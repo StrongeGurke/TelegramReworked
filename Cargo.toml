@@ -1,6 +1,6 @@
 [package]
 name = "telegram-reworked"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Unofficial Telegram client for Windows 11: native, AMOLED black, private."
 license = "MIT"
@@ -13,12 +13,21 @@ path = "src/main.rs"
 [dependencies]
 # The DNS crate behind grammers' proxy feature needs a critical-section backend.
 critical-section = { version = "1", features = ["std"] }
+flate2 = "1"
+getrandom = "0.4"
 grammers-client = { version = "0.12", default-features = false, features = ["fs", "proxy"] }
+grammers-crypto = "0.12"
 grammers-mtproto = "0.12"
 grammers-session = { version = "0.12", default-features = false }
+grammers-tl-types = "0.12"
 image-webp = "0.2"
+md5 = "0.8"
+num-bigint = "0.5"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
 qrcodegen = "1.8"
 schannel = "0.1"
+sha1 = "0.11"
+sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net", "macros", "fs", "io-util"] }
 windows-numerics = "0.101"
 zune-jpeg = "0.5"
@@ -35,10 +44,13 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -50,6 +62,7 @@ features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",

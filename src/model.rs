@@ -4,10 +4,23 @@ use std::{path::PathBuf, sync::Arc};
 
 use grammers_client::media::{ChatPhoto, Media, PhotoSize};
 
-use crate::{image::Pixels, vault::Settings};
+use crate::{image::Pixels, player::Clip, secret, vault::Settings};
 
 /// Bot-API style dialog id: unique across users, groups and channels.
 pub type ChatId = i64;
+
+/// Secret chats are not part of that numbering: theirs start here.
+pub const SECRET: ChatId = 1 << 50;
+
+pub fn secret_id(id: i32) -> ChatId {
+    SECRET + id as u32 as i64
+}
+
+/// The user id an account belongs to. 0 while somebody is still logging in.
+pub type AccountId = i64;
+
+/// For whatever is not about one account in particular.
+pub const HERE: AccountId = -1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -15,6 +28,8 @@ pub enum Kind {
     User,
     Group,
     Channel,
+    /// End-to-end encrypted, only on this PC.
+    Secret,
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +46,11 @@ pub struct Chat {
     pub muted: bool,
     pub can_send: bool,
     pub status: String,
+    pub bot: bool,
+    /// We may change its name and remove people.
+    pub admin: bool,
+    /// Readable, but we are not in it.
+    pub left: bool,
     /// Newest outgoing message the other side has read.
     pub read_out: i32,
     /// Newest message, so that nothing is counted twice after a reconnect.
@@ -50,7 +70,7 @@ pub enum Style {
     Link(Option<String>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entity {
     /// UTF-16 offsets, as used by both Telegram and DirectWrite.
     pub start: u32,
@@ -58,11 +78,20 @@ pub struct Entity {
     pub style: Style,
 }
 
+/// Where a file comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Cloud(Arc<Media>),
+    Secret(Arc<secret::File>),
+}
+
 #[derive(Clone, Debug)]
 pub enum ImageSrc {
     Avatar(ChatPhoto),
     Size(PhotoSize),
-    Full(Arc<Media>),
+    Full(Source),
+    /// Came with the message.
+    Here(Arc<Vec<u8>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -82,8 +111,25 @@ pub struct Attachment {
     pub title: String,
     pub detail: String,
     pub image: Option<ImageSrc>,
-    pub media: Arc<Media>,
+    pub media: Source,
+    /// GIFs and animated stickers.
+    pub moves: bool,
+    /// Length in seconds of what can be played, 0 for everything else.
+    pub secs: i32,
+    pub size: usize,
 }
+
+/// What a button under a message does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Press {
+    Url(String),
+    Data(Vec<u8>),
+    Copy(String),
+    /// Needs something only official apps have.
+    Unsupported,
+}
+
+pub type Buttons = Vec<Vec<(String, Press)>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Msg {
@@ -107,6 +153,11 @@ pub struct Msg {
     pub reactions: String,
     /// The chat forbids copying and saving.
     pub protected: bool,
+    pub buttons: Buttons,
+    /// Answers a bot offers. `Some(empty)` takes them away again.
+    pub keyboard: Option<Vec<Vec<String>>>,
+    /// Seconds until a secret message disappears after it was read.
+    pub ttl: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +184,146 @@ pub enum Link {
     Online,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: ChatId,
+    pub name: String,
+    /// Owner, admin or empty.
+    pub role: &'static str,
+    pub bot: bool,
+}
+
+/// Everything worth knowing about a chat.
+#[derive(Clone, Debug, Default)]
+pub struct About {
+    pub chat: ChatId,
+    pub text: String,
+    pub phone: String,
+    pub link: String,
+    pub people: Vec<Person>,
+    pub count: i32,
+    pub blocked: bool,
+    pub contact: bool,
+    /// Seconds after which new messages delete themselves.
+    pub ttl: i32,
+    pub commands: Vec<(String, String)>,
+    /// Secret chats: what both people compare.
+    pub key: Option<[u8; 36]>,
+}
+
+/// The logged-in person.
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub first: String,
+    pub last: String,
+    pub username: String,
+    pub bio: String,
+    pub phone: String,
+    pub photo: Option<ChatPhoto>,
+    /// Whether two-step verification is on.
+    pub password: bool,
+    /// Months without a login until Telegram deletes the account.
+    pub months: i32,
+}
+
+/// One of the accounts on this PC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Login {
+    pub id: AccountId,
+    pub name: String,
+}
+
+/// Who may see something: `RULES` lists the things.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Who {
+    Everybody,
+    Contacts,
+    Nobody,
+}
+
+/// What Telegram lets an account decide about itself.
+pub const RULES: [&str; 11] = [
+    "Phone number",
+    "Found by phone number",
+    "Last seen and online",
+    "Profile photo",
+    "Bio",
+    "Birthday",
+    "Link in forwarded messages",
+    "Calls",
+    "Peer-to-peer calls",
+    "Adding to groups",
+    "Messages from strangers",
+];
+
+/// Privacy settings of the account itself, as Telegram enforces them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules {
+    /// One for each of `RULES`.
+    pub who: Vec<Option<Who>>,
+    /// Strangers land muted in the archive.
+    pub archive_strangers: bool,
+    pub hide_read_time: bool,
+    /// Suggest the people written to most.
+    pub top_people: bool,
+    /// Seconds after which messages in new chats delete themselves.
+    pub ttl: i32,
+}
+
+/// One thing to change about a chat.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tweak {
+    Pin(bool),
+    Archive(bool),
+    /// Until when, 0 for not at all.
+    Mute(i32),
+    Unread(bool),
+    Block(bool),
+    Contact(bool),
+    Ttl(i32),
+    Title(String),
+    Text(String),
+    /// Remove the messages: only here, or for the other person too.
+    Clear {
+        both: bool,
+    },
+    Leave {
+        delete: bool,
+    },
+    Kick(ChatId),
+    Invite,
+    Join,
+}
+
+/// One thing to change about the account.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Own {
+    Name(String, String),
+    Bio(String),
+    Username(String),
+    Photo(PathBuf),
+    NoPhoto,
+    Months(i32),
+}
+
 pub enum Cmd {
+    // For the whole app
+    /// Connect this account and show it.
+    Use(AccountId),
+    /// Log in to one more account.
+    Add,
+    /// Changed our mind about that.
+    DropNew,
+    Unlock(String),
+    /// Current passcode, then the new one.
+    Passcode {
+        old: String,
+        new: Option<String>,
+    },
+    CheckUpdate {
+        asked: bool,
+    },
+    Update(Box<crate::update::Release>),
     /// Connect using these settings (also used after settings change).
     Start(Settings),
     Configure(Settings),
@@ -180,15 +370,68 @@ pub enum Cmd {
     },
     Read(ChatId),
     Typing(ChatId),
+    Tweak(ChatId, Tweak),
+    About(ChatId),
+    /// Open the chat with somebody seen before.
+    Show(ChatId),
+    /// A new group or channel.
+    Create {
+        title: String,
+        channel: bool,
+    },
+    /// An invite link or a public name.
+    Join(String),
+    Press {
+        chat: ChatId,
+        id: i32,
+        data: Vec<u8>,
+    },
+    Forward {
+        from: ChatId,
+        ids: Vec<i32>,
+        to: ChatId,
+    },
+    PinMsg {
+        chat: ChatId,
+        id: i32,
+    },
+    Find {
+        chat: ChatId,
+        text: String,
+    },
+    Profile,
+    Own(Own),
+    Rules,
+    Rule(usize, Who),
+    /// Archive strangers, hide read time, suggest people, auto-delete.
+    Global(Rules),
+    Blocked,
+    Webs,
+    EndWeb(i64),
+    EndDevices,
+    /// Start an encrypted chat with this person.
+    Secret(ChatId),
     Presence(bool),
     Image {
         key: u64,
         src: ImageSrc,
+        /// The message it belongs to, to renew an expired reference.
+        from: Option<(ChatId, i32)>,
         side: u32,
     },
+    /// Something that moves or makes a sound.
+    Clip {
+        key: u64,
+        src: Source,
+        from: (ChatId, i32),
+        side: u32,
+        /// Play it once, with its sound, instead of for ever.
+        once: bool,
+    },
     Save {
-        media: Arc<Media>,
+        media: Source,
         name: String,
+        from: (ChatId, i32),
     },
     Sponsored(ChatId),
     SponsoredSeen(Vec<u8>),
@@ -200,6 +443,20 @@ pub enum Cmd {
 
 pub enum Ev {
     Link(Link),
+    /// All accounts on this PC, and the one to show.
+    Accounts(Vec<Login>, AccountId),
+    /// The new login turned out to be this account.
+    Is(AccountId),
+    /// The account is gone from this PC.
+    Gone,
+    /// Waiting for the passcode. `true`: the last one was wrong.
+    Locked(bool),
+    Unlocked,
+    /// The passcode was set or removed, or the current one was wrong.
+    PasscodeSet(Result<bool, &'static str>),
+    Release(Box<crate::update::Release>),
+    /// Nothing newer.
+    UpToDate,
     // Login steps
     NeedApi,
     NeedSetupCode,
@@ -263,6 +520,36 @@ pub enum Ev {
     Muted {
         chat: ChatId,
         on: bool,
+    },
+    Pinned {
+        chat: ChatId,
+        on: bool,
+    },
+    Archived {
+        chat: ChatId,
+        on: bool,
+    },
+    /// Not in the list any more.
+    ChatGone(ChatId),
+    /// Its messages are gone.
+    Cleared(ChatId),
+    /// Open this chat now.
+    Show(Box<Chat>),
+    /// Something about a chat in the list changed.
+    Changed(Box<Chat>),
+    About(Box<About>),
+    Results {
+        chat: ChatId,
+        list: Vec<Msg>,
+    },
+    Profile(Box<Profile>),
+    Rules(Box<Rules>),
+    Blocked(Vec<Person>),
+    Webs(Vec<Device>),
+    Url(String),
+    Clip {
+        key: u64,
+        clip: Option<Box<Clip>>,
     },
     Typing(ChatId),
     Status {

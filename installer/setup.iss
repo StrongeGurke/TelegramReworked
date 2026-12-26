@@ -1,4 +1,5 @@
-; Per-user installer: no admin rights, no services, no updater. Autostart only if turned on in the app.
+; Per-user installer: no admin rights, no services. Autostart only if turned on in the app.
+; The app starts it again for an update, silently and with /relaunch=1.
 #ifndef Version
   #define Version "0.0.0"
 #endif
@@ -32,12 +33,15 @@ CloseApplications=yes
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestDir: "{app}"; DestName: "PRIVACY.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Unofficial Telegram Reworked"; Filename: "{app}\TelegramReworked.exe"
 
 [Run]
 Filename: "{app}\TelegramReworked.exe"; Description: "Start now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TelegramReworked.exe"; Flags: nowait skipifnotsilent; Check: Relaunch
 
 [Registry]
 ; Written by the app when "Start with Windows" is on. Only removed here, never created.
@@ -52,6 +56,11 @@ Filename: "{app}\TelegramReworked.exe"; Parameters: "--quit"; RunOnceId: "Quit";
 Type: filesandordirs; Name: "{userappdata}\TelegramReworked"
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
 // Closing the window only hides it, so ask the running app to quit before replacing it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

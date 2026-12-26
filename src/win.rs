@@ -26,20 +26,34 @@ pub enum Clip {
     File(PathBuf),
 }
 
-/// Copy text, but keep it out of clipboard history (Win+V) and cloud sync.
-pub fn copy(hwnd: HWND, text: &str) {
+/// Copy text. Unless `history`, keep it out of clipboard history (Win+V) and cloud sync.
+/// Returns a number that stays the same as long as nobody else copies something.
+pub fn copy(hwnd: HWND, text: &str, history: bool) -> u32 {
     let wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
     let bytes = |v: &[u16]| v.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
-            return;
+            return 0;
         }
         let _ = EmptyClipboard();
         set_clip(CF_UNICODETEXT.0 as u32, &bytes(&wide));
-        for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
-            set_clip(RegisterClipboardFormatW(name), &[0; 4]);
+        if !history {
+            for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+                set_clip(RegisterClipboardFormatW(name), &[0; 4]);
+            }
         }
         let _ = CloseClipboard();
+        GetClipboardSequenceNumber()
+    }
+}
+
+/// Empty the clipboard if it still holds what `copy` put there.
+pub fn wipe_clip(hwnd: HWND, number: u32) {
+    unsafe {
+        if GetClipboardSequenceNumber() == number && OpenClipboard(Some(hwnd)).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
     }
 }
 
@@ -213,6 +227,24 @@ pub fn short_date(t: i64, now: i64) -> String {
 /// The Windows sound for a new chat message.
 pub fn chime() {
     let _ = unsafe { PlaySoundW(w!("Notification.IM"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+}
+
+/// A sound that plays until it ends or is dropped.
+pub struct Sound(#[allow(dead_code)] Vec<u8>);
+
+impl Sound {
+    pub fn play(wav: Vec<u8>) -> Self {
+        // Windows reads from this memory while it plays, and moving a `Vec` does not move its contents.
+        let _ = unsafe { PlaySoundW(PCWSTR(wav.as_ptr() as _), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+        Self(wav)
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        // Returns only once nothing reads the memory any more.
+        let _ = unsafe { PlaySoundW(None, None, SND_FLAGS(0)) };
+    }
 }
 
 pub fn set_on_top(hwnd: HWND, on: bool) {

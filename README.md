@@ -1,8 +1,8 @@
 # TelegramReworked
 
 An **unofficial** Telegram client for Windows 11, written from scratch in Rust.
-Pure black for OLED screens, one small executable, and new messages in an island at the
-top of your desktop.
+Pure black for OLED screens, one small executable, several accounts, end-to-end encrypted
+secret chats, and new messages in an island at the top of your desktop.
 
 ![Chat window with a message popup](docs/screenshot.png)
 
@@ -35,17 +35,20 @@ tells you when to try again. A key you already have works right away.
 
 ## Quiet by design
 
-Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.4.0:
+Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.5.0:
 
 | | CPU | Memory (private) | Connections |
 | --- | --- | --- | --- |
-| Window open, idle | **0 frames drawn**, below 0.5 % of one core | ~85 MB, mostly the graphics driver | 1 |
+| Window open, idle | **0 frames drawn**, below 1 % of one core | ~82 MB, mostly the graphics driver | 1 |
 | Minimised or closed | **0.00 %** | ~40 MB | 1, or **0** with *While open* |
 
 What is left while idle comes from the graphics driver and from Windows messages sent to
 every window, not from this app doing work.
 
-- No updater, no telemetry, no crash reports. Starting with Windows is off until you turn it on.
+- No telemetry, no crash reports. Starting with Windows is off until you turn it on.
+- **Updates ask first.** Twice a day the app asks GitHub whether there is a newer version
+  and tells you. One click installs it, and you stay logged in. The download has to match
+  the checksum GitHub lists for it. You can turn the question off.
 - **Closing the window keeps the app running** near the clock, with one connection to
   Telegram, so that messages still arrive. Right-click the icon there to quit.
 - Do not want that? *Settings → Alerts → Receive messages*:
@@ -73,25 +76,46 @@ Measured on a 165 Hz monitor: 95 % of frames arrived exactly on time, with 2 to 
 work each. The rest are mostly things shown for the very first time. You can reduce animations to fades or turn them off, and the app follows the
 Windows setting *Animation effects*.
 
+## Secret chats
+
+Right-click a person and choose **Start secret chat**. Such a chat exists only on this PC and
+on one device of the other person. Telegram carries it but cannot read it. Messages can
+delete themselves after they were read, and both sides can compare a picture of the key to be
+sure that nobody sits in between.
+
+If somebody asks *you* for a secret chat, it waits until you accept. The first of your
+devices that accepts gets it, so you may prefer your phone.
+
+The code follows [Telegram's published rules](https://core.telegram.org/api/end-to-end),
+but no independent expert has reviewed it.
+
+## Several accounts
+
+Click your picture at the top left to add an account or switch (`Ctrl+1` to `Ctrl+9`). Each has its
+own connection, and messages from all of them can pop up. Logins survive restarts and updates.
+
 ## Private by design
 
-- **One file on disk.** The login key and settings sit in
-  `%APPDATA%\TelegramReworked\vault.bin`, encrypted with your Windows account (DPAPI).
-  Chats, pictures and drafts are never written to disk.
-- **Hidden from screen capture.** Screenshots, recordings and Windows Recall see a black
-  window. This is a setting.
+Safe settings are the default. You may change every one of them, and the app says plainly
+what you give up when you do. [PRIVACY.md](PRIVACY.md) lists who your PC talks to.
+
+- **One file on disk**, `%APPDATA%\TelegramReworked\vault.bin`, encrypted with your Windows
+  account (DPAPI). It holds logins, settings and secret chats. Normal chats, pictures and
+  drafts are never written to disk.
+- **Passcode**, optional: encrypts your accounts once more and locks the app by hand, after a
+  while, or when closed. It can wipe everything after ten wrong tries.
+- **Hidden from screen capture.** Screenshots, recordings and Windows Recall see a black window.
 - **SOCKS5 proxy**, for example Tor. If the proxy is down, the app stays offline and
   does not fall back to a direct connection.
 - **Location and camera data are removed** from JPEG and PNG photos before sending. If that
   fails, the photo is not sent. Videos and other files are sent unchanged.
 - **No link previews** are requested for messages you send.
-- **Copied messages stay out** of clipboard history and cloud clipboard.
+- **Copied messages stay out** of clipboard history and cloud clipboard, and can vanish after a minute.
 - **Downloads are marked** as coming from the internet and are never opened for you.
 - **Links with a hidden target** show where they really go before opening.
-- **Lock down account privacy** hides your number, last seen, birthday and the link on
-  forwarded messages from everyone, and limits photo, bio, calls and group invites to
-  contacts. It changes your account, so it applies to all your devices. Telegram also
-  stops showing you other people's last seen.
+- **Your account's own privacy settings**, all in one place: who sees your number, last seen,
+  photo, bio and birthday, who may call, add or write to you. *Lock down everything* sets
+  them to the strictest at once. This applies to all your devices.
 
 ## Settings
 
@@ -99,12 +123,15 @@ Windows setting *Animation effects*.
 
 | Page | What you can change |
 | --- | --- |
-| Look | Accent colour, message text size, animations, compact chat list, window position, always on top |
-| Chats | `Enter` sends or starts a new line, scroll speed |
-| Alerts | When to receive messages, start with Windows, popups in the app and on the desktop, whose, where, how long, text, sound, full-screen apps |
-| Privacy | Screen capture, loading photos and profile photos, account lock down, logged-in devices |
-| Network | SOCKS5 proxy |
-| Account | Log out and wipe |
+| Look | Accent colour, message text size, animations, compact chat list, window |
+| Chats | What `Enter` does, asking before writing to many, loading photos, playing GIFs and stickers, scroll speed |
+| Alerts | When to receive messages, start with Windows, all accounts at once, popups: whose, where, how long, text, sound |
+| Security | Passcode and lock, screen capture, secret chats, clipboard, photo data, links, proxy, updates |
+| Privacy | Who can see or do what, strangers, reading times, automatic deletion, blocked people |
+| Account | Name, username, bio, photo, accounts on this PC, logged-in devices and websites, self-destruction, logging out |
+
+Right-click a chat to pin, mute, archive, mark, block or delete it. Click its name at the top for
+everything else: members, invite link, bot commands, shared settings.
 
 ### What it cannot do for you
 
@@ -117,9 +144,10 @@ Windows setting *Animation effects*.
 
 ## What is missing
 
-No secret chats, calls, voice message playback, animated stickers, polls or screen reader
-support yet. Self-destructing media must be opened on your phone. Channels show Telegram's
-official sponsored messages as plain text, because Telegram's
+No calls, polls, stories, video messages recorded here, sticker picker or screen reader support
+yet. View-once media must be opened on your phone, and two-step verification is set up in an
+official app. Secret chats show photos and files, but no voice messages can be recorded.
+Channels show Telegram's official sponsored messages as plain text, because Telegram's
 [API terms](https://core.telegram.org/api/terms) require it. Nothing is loaded from the
 advertiser unless you click.
 
@@ -131,10 +159,13 @@ advertiser unless you click.
 | `↑` in an empty field | Edit your last message |
 | `Ctrl+Enter` | Always send |
 | `Ctrl+,` | Settings |
-| `Ctrl+F` | Search (`Enter` also searches Telegram) |
+| `Ctrl+F` | Search all chats (`Enter` also searches Telegram) |
+| `Ctrl+Shift+F` | Search in this chat |
+| `Ctrl+1` … `Ctrl+9` | Switch account |
+| `Ctrl+L` | Lock |
 | `Alt+↑` / `Alt+↓` | Previous / next chat |
 | `Esc` | Cancel, close, go back |
-| Right click | Reply, react, copy, save, edit, delete |
+| Right click | Everything you can do with a chat or message |
 
 ## Build
 
@@ -155,16 +186,19 @@ published program, and Telegram ties it to the account that created it.
 | File | Job |
 | --- | --- |
 | `main.rs` | Window, message loop |
-| `ui.rs`, `view.rs`, `edit.rs` | State and input, drawing, text fields |
-| `gfx.rs`, `image.rs` | Direct2D, safe picture decoding |
-| `net.rs` | Everything that talks to Telegram, on [grammers](https://codeberg.org/Lonami/grammers) |
-| `portal.rs` | One-time key setup at my.telegram.org |
-| `pop.rs` | The island on the desktop |
-| `motion.rs` | Springs |
-| `vault.rs`, `files.rs`, `win.rs` | Encrypted storage, file safety, Windows helpers |
+| `ui.rs`, `seats.rs`, `edit.rs` | State and input, several accounts, text fields |
+| `view.rs`, `over.rs`, `pages.rs` | Drawing: chats, menus and questions, settings |
+| `gfx.rs`, `image.rs`, `player.rs`, `lottie.rs` | Direct2D, pictures, videos and sound, animated stickers |
+| `net.rs`, `manage.rs`, `media.rs`, `convert.rs` | Everything that talks to Telegram, on [grammers](https://codeberg.org/Lonami/grammers) |
+| `secret.rs`, `whisper.rs` | Secret chats: the encryption, and carrying it |
+| `portal.rs`, `update.rs`, `web.rs` | Key setup at my.telegram.org, updates from GitHub, a tiny HTTPS client |
+| `pop.rs`, `motion.rs` | The island on the desktop, springs |
+| `vault.rs`, `store.rs`, `files.rs`, `win.rs` | Encrypted storage, session, file safety, Windows helpers |
 
 [Notes on Telegram Desktop](docs/ANALYSIS.md) explain the design choices.
 
-## License
+## Legal
 
-[MIT](LICENSE)
+[MIT](LICENSE), without any warranty. The licences of the packages inside are in
+[THIRD-PARTY.txt](THIRD-PARTY.txt). [Legal notes](docs/LEGAL.md) explain how this app follows
+Telegram's API terms, and why it has no "ghost mode". Telegram is a trademark of its owner.

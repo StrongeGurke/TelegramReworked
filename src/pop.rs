@@ -196,7 +196,8 @@ impl Ui {
                 let Some(act) = p.pressed.take().filter(|a| Some(a) == p.hover.as_ref() && *a != Act::Block) else { return };
                 p.leave();
                 if act != Act::CloseIsland {
-                    if matches!(act, Act::Chat(_)) {
+                    // An update needs the window too: it shows how far it is.
+                    if matches!(act, Act::OpenIn(..) | Act::Update) {
                         let _ = unsafe { PostMessageW(Some(self.hwnd), crate::WM_SUMMON, WPARAM(0), LPARAM(0)) };
                     }
                     self.act(act);

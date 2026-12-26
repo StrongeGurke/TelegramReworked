@@ -1,22 +1,20 @@
 //! Network thread. Everything here is event driven: no polling, no prefetching.
-//! In sleep mode the connection is closed and the thread blocks on its channel.
+//! In sleep mode the connections are closed and the thread blocks on its channel.
+//! Every account has its own `Net` with its own connection. They share nothing but the vault.
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    io,
     num::NonZeroU32,
-    path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, mpsc::Sender},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, mpsc::Sender},
+    time::Duration,
 };
 
 use grammers_client::{
     Client, InvocationError, SenderPool, SignInError,
     client::{DialogIter, LoginToken, PasswordToken},
-    media::{Downloadable, Media, PhotoSize, Uploaded},
-    message::{InputMessage, Message},
+    message::InputMessage,
     peer::{Peer, User},
     sender::{AutoSleep, ConnectionParams, SenderPoolHandle, UpdatesConfiguration},
     tl,
@@ -24,137 +22,51 @@ use grammers_client::{
 };
 use grammers_mtproto::transport::{Intermediate, Obfuscated};
 use grammers_session::{
-    BoxFuture, Session, SessionData,
-    types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState},
+    Session,
+    types::{PeerId, PeerInfo, PeerRef},
     updates::UpdatesLike,
 };
 use tokio::{sync::mpsc, task::AbortHandle, time::timeout};
 
 use crate::{
-    files, image,
+    convert::*,
     model::*,
     portal::Portal,
-    vault::{Account, DcKey, Vault},
+    secret::{Group, Secret},
+    store::Store,
+    update,
+    vault::{Account, Settings, Toggle, Vault},
 };
 
-type Res<T = ()> = Result<T, InvocationError>;
+pub type Res<T = ()> = Result<T, InvocationError>;
 
 const PAGE: usize = 40;
-const MAX_IMAGE: usize = 12 << 20;
-
-// ---------------------------------------------------------------- session
-
-/// In-memory session. Only the bare minimum is exported to the vault.
-#[derive(Default)]
-struct Store(Mutex<(SessionData, Option<i64>)>);
-
-impl Store {
-    fn new(account: Option<&Account>) -> Self {
-        let mut data = SessionData::default();
-        let Some(a) = account else { return Self(Mutex::new((data, None))) };
-        data.home_dc = a.home_dc;
-        for k in &a.keys {
-            if let (std::net::SocketAddr::V4(ipv4), std::net::SocketAddr::V6(ipv6)) = (k.v4, k.v6) {
-                data.dc_options.insert(k.id, DcOption { id: k.id, ipv4, ipv6, auth_key: Some(k.key) });
-            }
-        }
-        let me = PeerInfo::User { id: a.user.0, auth: Some(PeerAuth::from_hash(a.user.1)), bot: Some(false), is_self: Some(true) };
-        data.peer_infos.insert(me.id(), me);
-        Self(Mutex::new((data, Some(a.user.0))))
-    }
-
-    fn account(&self) -> Option<Account> {
-        let g = self.0.lock().unwrap();
-        let me = g.1?;
-        let hash = g.0.peer_infos.get(&PeerId::user(me)?)?.auth()?.hash();
-        let keys = g.0.dc_options.values();
-        let keys = keys.filter_map(|d| Some(DcKey { id: d.id, v4: d.ipv4.into(), v6: d.ipv6.into(), key: d.auth_key? }));
-        Some(Account { home_dc: g.0.home_dc, user: (me, hash), keys: keys.collect() })
-    }
-}
-
-type Never = std::convert::Infallible;
-
-impl Session for Store {
-    type Error = Never;
-
-    fn home_dc_id(&self) -> Result<i32, Never> {
-        Ok(self.0.lock().unwrap().0.home_dc)
-    }
-
-    fn set_home_dc_id(&self, id: i32) -> BoxFuture<'_, Result<(), Never>> {
-        self.0.lock().unwrap().0.home_dc = id;
-        Box::pin(async { Ok(()) })
-    }
-
-    fn dc_option(&self, id: i32) -> Result<Option<DcOption>, Never> {
-        Ok(self.0.lock().unwrap().0.dc_options.get(&id).cloned())
-    }
-
-    fn set_dc_option(&self, dc: &DcOption) -> BoxFuture<'_, Result<(), Never>> {
-        self.0.lock().unwrap().0.dc_options.insert(dc.id, dc.clone());
-        Box::pin(async { Ok(()) })
-    }
-
-    fn peer(&self, id: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Never>> {
-        let g = self.0.lock().unwrap();
-        let id = if id == PeerId::self_user() { g.1.and_then(PeerId::user) } else { Some(id) };
-        let info = id.and_then(|id| g.0.peer_infos.get(&id).cloned());
-        Box::pin(async { Ok(info) })
-    }
-
-    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Never>> {
-        let mut g = self.0.lock().unwrap();
-        if let PeerInfo::User { id, is_self: Some(true), .. } = peer {
-            g.1 = Some(id);
-        }
-        g.0.peer_infos.entry(peer.id()).or_insert_with(|| peer.clone()).extend_info(&peer);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Never>> {
-        let state = self.0.lock().unwrap().0.updates_state.clone();
-        Box::pin(async { Ok(state) })
-    }
-
-    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Never>> {
-        let s = &mut self.0.lock().unwrap().0.updates_state;
-        match update {
-            UpdateState::All(all) => *s = all,
-            UpdateState::Primary { pts, date, seq } => (s.pts, s.date, s.seq) = (pts, date, seq),
-            UpdateState::Secondary { qts } => s.qts = qts,
-            UpdateState::Channel { id, pts } => {
-                s.channels.retain(|c| c.id != id);
-                s.channels.push(ChannelState { id, pts });
-            }
-        }
-        Box::pin(async { Ok(()) })
-    }
-}
 
 // ---------------------------------------------------------------- thread
 
 /// Sends events to the UI and wakes its message loop.
 #[derive(Clone)]
 pub struct Out {
-    pub tx: Sender<Ev>,
+    pub tx: Sender<(AccountId, Ev)>,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Out {
-    pub fn send(&self, ev: Ev) {
-        if self.tx.send(ev).is_ok() {
+    pub fn send(&self, account: AccountId, ev: Ev) {
+        if self.tx.send((account, ev)).is_ok() {
             (self.wake)();
         }
     }
 }
 
-pub fn spawn(out: Out) -> (mpsc::UnboundedSender<Cmd>, std::thread::JoinHandle<()>) {
+pub type Commands = mpsc::UnboundedSender<(AccountId, Cmd)>;
+
+pub fn spawn(out: Out) -> (Commands, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let thread = std::thread::Builder::new().name("net".into()).spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .max_blocking_threads(4)
+            .max_blocking_threads(6)
             .thread_keep_alive(Duration::from_secs(1))
             .build()
             .expect("tokio runtime");
@@ -163,8 +75,303 @@ pub fn spawn(out: Out) -> (mpsc::UnboundedSender<Cmd>, std::thread::JoinHandle<(
     (tx, thread.expect("network thread"))
 }
 
+pub struct App {
+    out: Out,
+    pub vault: RefCell<Vault>,
+    nets: RefCell<Vec<Rc<Net>>>,
+    /// The account on screen.
+    active: Cell<AccountId>,
+    awake: Cell<bool>,
+    portal: RefCell<Option<Portal>>,
+    /// The numbers for new secret chats, already proven sound, and their version.
+    pub group: tokio::sync::Mutex<Option<(i32, Rc<Group>)>>,
+}
+
+async fn main(out: Out, mut rx: mpsc::UnboundedReceiver<(AccountId, Cmd)>) {
+    let app = Rc::new(App {
+        out,
+        vault: Default::default(),
+        nets: Default::default(),
+        active: Cell::new(0),
+        awake: Cell::new(true),
+        portal: Default::default(),
+        group: Default::default(),
+    });
+    while let Some((to, cmd)) = rx.recv().await {
+        match cmd {
+            Cmd::Quit => break,
+            Cmd::Sleep => {
+                app.awake.set(false);
+                app.hang_up().await;
+            }
+            Cmd::Wake => {
+                app.awake.set(true);
+                app.connect();
+            }
+            Cmd::Start(settings) => {
+                app.hang_up().await;
+                *app.vault.borrow_mut() = Vault::load();
+                app.configure(settings);
+                app.open();
+            }
+            Cmd::Configure(settings) => app.configure(settings),
+            Cmd::Unlock(code) => app.unlock(&code).await,
+            Cmd::Passcode { old, new } => app.set_passcode(&old, new.as_deref()),
+            Cmd::Use(id) => app.show(id),
+            Cmd::Add => app.add(),
+            Cmd::DropNew => app.drop_new(),
+            Cmd::Setup(phone) => app.setup(phone),
+            Cmd::SetupCode(code) => app.setup_code(code),
+            Cmd::CheckUpdate { asked } => app.check_update(asked),
+            Cmd::Update(release) => app.update(*release),
+            cmd => {
+                if let Some(net) = app.net(to) {
+                    net.run(cmd);
+                }
+            }
+        }
+    }
+    app.hang_up().await;
+}
+
+impl App {
+    fn net(&self, id: AccountId) -> Option<Rc<Net>> {
+        self.nets.borrow().iter().find(|n| n.id.get() == id).cloned()
+    }
+
+    fn tell(&self, ev: Ev) {
+        self.out.send(HERE, ev);
+    }
+
+    fn save(&self, clean: bool) {
+        let mut vault = self.vault.borrow_mut();
+        let done = if clean { vault.save_clean() } else { vault.save() };
+        if let Err(e) = done {
+            self.tell(Ev::Error(format!("Could not save settings: {e}")));
+        }
+    }
+
+    fn configure(self: &Rc<Self>, mut settings: Settings) {
+        let old = {
+            let mut vault = self.vault.borrow_mut();
+            settings.tries = vault.settings.tries;
+            std::mem::replace(&mut vault.settings, settings)
+        };
+        self.save(false);
+        let new = self.vault.borrow().settings.clone();
+        if old.proxy != new.proxy {
+            for n in self.nets.borrow().iter() {
+                n.disconnect();
+            }
+        }
+        if old.proxy != new.proxy || old.on(Toggle::AllAccounts) != new.on(Toggle::AllAccounts) {
+            self.connect();
+        }
+    }
+
+    /// Start with the accounts in the vault, or with a login if there are none.
+    fn open(self: &Rc<Self>) {
+        if self.vault.borrow().locked() {
+            return self.tell(Ev::Locked(false));
+        }
+        let (accounts, active) = {
+            let v = self.vault.borrow();
+            (v.accounts.clone(), v.active)
+        };
+        *self.nets.borrow_mut() = accounts.iter().map(|a| Net::new(self, Some(a))).collect();
+        self.nets.borrow().iter().for_each(|n| n.arm_expiry());
+        self.show(active);
+    }
+
+    /// Put this account on screen, or the next best thing if it is gone.
+    fn show(self: &Rc<Self>, id: AccountId) {
+        if self.nets.borrow().is_empty() {
+            self.nets.borrow_mut().push(Net::new(self, None));
+        }
+        let id = if self.net(id).is_some() { id } else { self.nets.borrow()[0].id.get() };
+        self.active.set(id);
+        if id != 0 && self.vault.borrow().active != id {
+            self.vault.borrow_mut().active = id;
+            self.save(false);
+        }
+        self.announce();
+        self.connect();
+    }
+
+    fn announce(&self) {
+        let list = self.nets.borrow().iter().map(|n| Login { id: n.id.get(), name: n.name.borrow().clone() }).collect();
+        self.tell(Ev::Accounts(list, self.active.get()));
+    }
+
+    /// Connect whoever should be connected, and only them.
+    fn connect(self: &Rc<Self>) {
+        let all = self.vault.borrow().settings.on(Toggle::AllAccounts);
+        let nets = self.nets.borrow().clone();
+        for n in nets {
+            if self.awake.get() && (all || n.id.get() == self.active.get()) { n.connect() } else { n.disconnect() }
+        }
+    }
+
+    async fn hang_up(&self) {
+        let one = |n: &Rc<Net>| {
+            let n = n.clone();
+            tokio::task::spawn_local(async move {
+                n.goodbye().await;
+                n.disconnect();
+            })
+        };
+        let all: Vec<_> = self.nets.borrow().iter().map(one).collect();
+        for t in all {
+            let _ = t.await;
+        }
+    }
+
+    fn add(self: &Rc<Self>) {
+        if self.net(0).is_none() {
+            self.nets.borrow_mut().push(Net::new(self, None));
+        }
+        self.show(0);
+    }
+
+    fn drop_new(self: &Rc<Self>) {
+        if let Some(n) = self.net(0) {
+            n.disconnect();
+            self.nets.borrow_mut().retain(|n| n.id.get() != 0);
+        }
+        let last = self.vault.borrow().active;
+        self.show(last);
+    }
+
+    async fn unlock(self: &Rc<Self>, code: &str) {
+        let was_locked = self.vault.borrow().locked();
+        let right = self.vault.borrow_mut().unlock(code);
+        let (tries, wipe) = {
+            let s = &mut self.vault.borrow_mut().settings;
+            let before = s.tries;
+            s.tries = if right { 0 } else { s.tries + 1 };
+            if right && before == 0 && !was_locked {
+                return self.tell(Ev::Unlocked);
+            }
+            (s.tries, s.on(Toggle::WipeOnFail))
+        };
+        if wipe && tries >= 10 {
+            let nets: Vec<_> = self.nets.borrow_mut().drain(..).collect();
+            for n in nets {
+                if let Ok(c) = n.client() {
+                    let _ = timeout(Duration::from_secs(5), c.sign_out()).await;
+                }
+                n.disconnect();
+            }
+            {
+                let mut v = self.vault.borrow_mut();
+                (v.accounts, v.lock, v.active, v.settings.tries) = (vec![], None, 0, 0);
+            }
+            self.save(true);
+            self.tell(Ev::PasscodeSet(Ok(false)));
+            self.tell(Ev::Unlocked);
+            self.open();
+            return self.tell(Ev::Error("Ten wrong passcodes: everything on this PC was wiped".into()));
+        }
+        self.save(false);
+        if !right {
+            return self.tell(Ev::Locked(true));
+        }
+        self.tell(Ev::Unlocked);
+        if was_locked {
+            self.open();
+        }
+    }
+
+    fn set_passcode(&self, old: &str, new: Option<&str>) {
+        if !self.vault.borrow_mut().unlock(old) {
+            return self.tell(Ev::PasscodeSet(Err("That is not the current passcode")));
+        }
+        self.vault.borrow_mut().set_passcode(new);
+        // No older version without the passcode may stay behind.
+        self.save(true);
+        self.tell(Ev::PasscodeSet(Ok(new.is_some())));
+    }
+
+    // ------------------------------------------------------------ setting up a key
+
+    fn setup(self: &Rc<Self>, phone: String) {
+        let app = self.clone();
+        let proxy = self.vault.borrow().settings.proxy.clone();
+        tokio::task::spawn_local(async move {
+            match tokio::task::spawn_blocking(move || Portal::start(&proxy, &phone)).await {
+                Ok(Ok(portal)) => {
+                    *app.portal.borrow_mut() = Some(portal);
+                    app.out.send(0, Ev::NeedSetupCode);
+                }
+                Ok(Err(why)) => app.tell(Ev::Error(why)),
+                Err(_) => app.tell(Ev::Error("The setup failed unexpectedly".into())),
+            }
+        });
+    }
+
+    fn setup_code(self: &Rc<Self>, code: String) {
+        let app = self.clone();
+        let Some(mut portal) = self.portal.borrow_mut().take() else { return };
+        tokio::task::spawn_local(async move {
+            let work = move || {
+                let key = portal.finish(&code);
+                (portal, key)
+            };
+            match tokio::task::spawn_blocking(work).await {
+                Ok((portal, Ok((id, hash)))) => {
+                    {
+                        let s = &mut app.vault.borrow_mut().settings;
+                        (s.api_id, s.api_hash) = (id, hash.clone());
+                    }
+                    app.save(false);
+                    app.tell(Ev::Key(id, hash));
+                    if let Some(net) = app.net(0) {
+                        *net.resume.borrow_mut() = Some(portal.phone);
+                        net.connect();
+                    }
+                }
+                Ok((portal, Err(why))) => {
+                    *app.portal.borrow_mut() = Some(portal);
+                    app.tell(Ev::Error(why));
+                }
+                Err(_) => app.tell(Ev::Error("The setup failed unexpectedly".into())),
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ new versions
+
+    fn check_update(self: &Rc<Self>, asked: bool) {
+        let app = self.clone();
+        let proxy = self.vault.borrow().settings.proxy.clone();
+        tokio::task::spawn_local(async move {
+            match tokio::task::spawn_blocking(move || update::check(&proxy)).await {
+                Ok(Ok(Some(r))) => app.tell(Ev::Release(Box::new(r))),
+                Ok(Ok(None)) if asked => app.tell(Ev::UpToDate),
+                Ok(Err(why)) if asked => app.tell(Ev::Error(why)),
+                _ => {}
+            }
+        });
+    }
+
+    fn update(self: &Rc<Self>, release: update::Release) {
+        let app = self.clone();
+        let proxy = self.vault.borrow().settings.proxy.clone();
+        tokio::task::spawn_local(async move {
+            // Success needs no message: the installer closes this app.
+            match tokio::task::spawn_blocking(move || update::install(&proxy, &release)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(why)) => app.tell(Ev::Error(why)),
+                Err(_) => app.tell(Ev::Error("The update failed unexpectedly".into())),
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- one account
+
 #[derive(Default)]
-enum Login {
+enum Pending {
     #[default]
     None,
     Code(LoginToken),
@@ -172,24 +379,28 @@ enum Login {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Note {
+struct Mark {
     /// `None` follows the setting for all chats of its kind.
     until: Option<i32>,
     pinned: bool,
     archived: bool,
 }
 
-impl Note {
+impl Mark {
     fn of(d: &tl::types::Dialog) -> Self {
         let tl::enums::PeerNotifySettings::Settings(n) = &d.notify_settings;
         Self { until: n.mute_until, pinned: d.pinned, archived: d.folder_id == Some(1) }
     }
 }
 
-struct Net {
-    out: Out,
-    vault: RefCell<Vault>,
-    store: RefCell<Arc<Store>>,
+pub struct Net {
+    pub app: Rc<App>,
+    /// 0 until somebody is logged in.
+    pub id: Cell<AccountId>,
+    pub name: RefCell<String>,
+    /// The key this account was logged in with. A session belongs to one key.
+    api: RefCell<Option<(i32, String)>>,
+    pub store: Arc<Store>,
     client: RefCell<Option<Client>>,
     pool: RefCell<Option<SenderPoolHandle>>,
     /// Tasks that must die when the connection is torn down.
@@ -197,98 +408,111 @@ struct Net {
     qr: RefCell<Option<AbortHandle>>,
     updates: tokio::sync::Mutex<Option<mpsc::Receiver<UpdatesLike>>>,
     dialogs: tokio::sync::Mutex<Option<DialogIter>>,
-    login: RefCell<Login>,
-    portal: RefCell<Option<Portal>>,
+    login: RefCell<Pending>,
     /// Phone number to continue with once the new key is connected.
     resume: RefCell<Option<String>>,
-    peers: RefCell<HashMap<ChatId, PeerRef>>,
+    pub peers: RefCell<HashMap<ChatId, PeerRef>>,
+    /// Every chat and person seen so far, for messages that only name them.
+    pub known: RefCell<HashMap<ChatId, Chat>>,
     /// What the server says about muting, pinning and archiving each chat.
-    notes: RefCell<HashMap<ChatId, Note>>,
+    marks: RefCell<HashMap<ChatId, Mark>>,
     mute_defaults: Cell<[bool; 3]>,
-    downloads: tokio::sync::Semaphore,
-}
-
-async fn main(out: Out, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-    let net = Rc::new(Net {
-        out,
-        vault: Default::default(),
-        store: Default::default(),
-        client: Default::default(),
-        pool: Default::default(),
-        tasks: Default::default(),
-        qr: Default::default(),
-        updates: Default::default(),
-        dialogs: Default::default(),
-        login: Default::default(),
-        portal: Default::default(),
-        resume: Default::default(),
-        peers: Default::default(),
-        notes: Default::default(),
-        mute_defaults: Default::default(),
-        downloads: tokio::sync::Semaphore::new(4),
-    });
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            Cmd::Quit => break,
-            Cmd::Sleep => {
-                net.goodbye().await;
-                net.disconnect();
-            }
-            Cmd::Wake => net.connect(),
-            Cmd::Start(settings) => {
-                net.disconnect();
-                let mut vault = Vault::load();
-                vault.settings = settings;
-                *net.store.borrow_mut() = Arc::new(Store::new(vault.account.as_ref()));
-                *net.vault.borrow_mut() = vault;
-                net.save();
-                net.connect();
-            }
-            Cmd::Configure(settings) => {
-                let old = std::mem::replace(&mut net.vault.borrow_mut().settings, settings);
-                net.save();
-                if old.proxy != net.vault.borrow().settings.proxy && net.client.borrow().is_some() {
-                    net.disconnect();
-                    net.connect();
-                }
-            }
-            cmd => net.run(cmd),
-        }
-    }
-    net.goodbye().await;
-    net.disconnect();
+    pub downloads: tokio::sync::Semaphore,
+    checking: Cell<bool>,
+    pub secrets: RefCell<Vec<Secret>>,
+    /// Position in the queue of secret messages, and when it was last looked at.
+    pub queue: Cell<(i32, i32)>,
+    /// Secret chats count every packet, so they leave one after the other.
+    pub line: tokio::sync::Mutex<()>,
+    pub expiry: RefCell<Option<AbortHandle>>,
 }
 
 impl Net {
-    fn save(&self) {
-        let mut vault = self.vault.borrow_mut();
-        if let Some(account) = self.store.borrow().account() {
-            vault.account = Some(account);
-        }
-        if let Err(e) = vault.save() {
-            self.out.send(Ev::Error(format!("Could not save settings: {e}")));
-        }
+    fn new(app: &Rc<App>, account: Option<&Account>) -> Rc<Self> {
+        let a = account.cloned().unwrap_or_default();
+        Rc::new(Self {
+            app: app.clone(),
+            id: Cell::new(a.user.0),
+            name: RefCell::new(a.name),
+            api: RefCell::new(a.api),
+            store: Arc::new(Store::new(account)),
+            client: Default::default(),
+            pool: Default::default(),
+            tasks: Default::default(),
+            qr: Default::default(),
+            updates: Default::default(),
+            dialogs: Default::default(),
+            login: Default::default(),
+            resume: Default::default(),
+            peers: Default::default(),
+            known: Default::default(),
+            marks: Default::default(),
+            mute_defaults: Default::default(),
+            downloads: tokio::sync::Semaphore::new(4),
+            checking: Cell::new(false),
+            secrets: RefCell::new(a.secrets),
+            queue: Cell::new(a.queue),
+            line: Default::default(),
+            expiry: Default::default(),
+        })
     }
 
-    fn client(&self) -> Res<Client> {
+    pub fn send(&self, ev: Ev) {
+        self.app.out.send(self.id.get(), ev);
+    }
+
+    fn logged_in(&self) -> bool {
+        self.id.get() != 0
+    }
+
+    pub fn save(&self) {
+        // While locked, or after a logout, there is nothing to add to.
+        if self.logged_in()
+            && let Some(mut account) = self.store.account()
+            && self.app.net(self.id.get()).is_some()
+        {
+            account.api = self.api.borrow().clone();
+            account.name = self.name.borrow().clone();
+            account.queue = self.queue.get();
+            account.secrets = self.secrets.borrow().clone();
+            let mut vault = self.app.vault.borrow_mut();
+            match vault.account(self.id.get()) {
+                Some(a) => *a = account,
+                None => vault.accounts.push(account),
+            }
+        }
+        self.app.save(false);
+    }
+
+    /// Save so that the spare copy no longer has what was deleted.
+    pub fn save_clean(&self) {
+        self.save();
+        self.app.save(false);
+    }
+
+    pub fn client(&self) -> Res<Client> {
         self.client.borrow().clone().ok_or(InvocationError::Dropped("not connected"))
     }
 
-    fn key(&self) -> Res<(i32, String)> {
-        self.vault.borrow().settings.key().ok_or(InvocationError::Dropped("no API key"))
+    fn key(&self) -> Option<(i32, String)> {
+        self.api.borrow().clone().or_else(|| self.app.vault.borrow().settings.key())
     }
 
-    fn peer(&self, id: ChatId) -> Res<PeerRef> {
+    pub fn peer(&self, id: ChatId) -> Res<PeerRef> {
         self.peers.borrow().get(&id).copied().ok_or(InvocationError::Dropped("unknown chat"))
+    }
+
+    pub fn on(&self, t: Toggle) -> bool {
+        self.app.vault.borrow().settings.on(t)
     }
 
     fn connect(self: &Rc<Self>) {
         if self.client.borrow().is_some() {
             return;
         }
-        let settings = self.vault.borrow().settings.clone();
-        let Some((api_id, _)) = settings.key() else { return self.out.send(Ev::NeedApi) };
-        self.out.send(Ev::Link(Link::Connecting));
+        let Some((api_id, _)) = self.key() else { return self.send(Ev::NeedApi) };
+        let proxy = self.app.vault.borrow().settings.proxy.clone();
+        self.send(Ev::Link(Link::Connecting));
         let params = ConnectionParams {
             // Say as little as possible about this machine.
             device_model: "Desktop".into(),
@@ -296,7 +520,7 @@ impl Net {
             app_version: env!("CARGO_PKG_VERSION").into(),
             system_lang_code: "en".into(),
             lang_code: "en".into(),
-            proxy_url: (!settings.proxy.is_empty()).then(|| format!("socks5://{}", settings.proxy)),
+            proxy_url: (!proxy.is_empty()).then(|| format!("socks5://{proxy}")),
             transport: Box::new(|| Box::new(Obfuscated::new(Intermediate::new()))),
             retry_policy: Box::new(AutoSleep {
                 tries: NonZeroU32::MIN,
@@ -305,7 +529,7 @@ impl Net {
             }),
             ..Default::default()
         };
-        let pool = SenderPool::with_configuration(self.store.borrow().clone(), api_id, params);
+        let pool = SenderPool::with_configuration(self.store.clone(), api_id, params);
         *self.pool.borrow_mut() = Some(pool.handle.thin.clone());
         let client = Client::new(pool.handle);
         self.track(tokio::task::spawn_local(pool.runner.run()).abort_handle());
@@ -313,19 +537,19 @@ impl Net {
         let net = self.clone();
         self.guard(async move {
             *net.updates.lock().await = Some(pool.updates);
-            if net.store.borrow().account().is_some() {
+            if net.logged_in() {
                 return net.boot().await;
             }
             // Reaching a datacenter proves the connection before asking for a login.
             net.client()?.invoke(&tl::functions::help::GetNearestDc {}).await?;
-            net.out.send(Ev::Link(Link::Online));
+            net.send(Ev::Link(Link::Online));
             let Some(phone) = net.resume.take() else {
-                net.out.send(Ev::NeedLogin);
+                net.send(Ev::NeedLogin);
                 return Ok(());
             };
             let result = net.request_code(&phone).await;
             if result.is_err() {
-                net.out.send(Ev::NeedLogin);
+                net.send(Ev::NeedLogin);
             }
             result
         });
@@ -343,28 +567,26 @@ impl Net {
         if let Ok(mut d) = self.dialogs.try_lock() {
             *d = None;
         }
-        if self.store.borrow().account().is_some() {
-            self.save();
-        }
-        self.out.send(Ev::Link(Link::Offline));
+        self.checking.set(false);
+        self.save();
+        self.send(Ev::Link(Link::Offline));
     }
 
     /// Tell Telegram we are offline before hanging up, but never make anyone wait for it.
     async fn goodbye(&self) {
-        let logged_in = self.store.borrow().account().is_some();
-        if let (Ok(c), true) = (self.client(), logged_in) {
+        if let (Ok(c), true) = (self.client(), self.logged_in()) {
             let _ = timeout(Duration::from_millis(600), c.invoke(&tl::functions::account::UpdateStatus { offline: true })).await;
         }
     }
 
-    fn track(&self, task: AbortHandle) {
+    pub fn track(&self, task: AbortHandle) {
         let mut tasks = self.tasks.borrow_mut();
         tasks.retain(|t| !t.is_finished());
         tasks.push(task);
     }
 
     /// Run a future, reporting its error (or panic) instead of dying silently.
-    fn guard(self: &Rc<Self>, fut: impl Future<Output = Res> + 'static) -> AbortHandle {
+    pub fn guard(self: &Rc<Self>, fut: impl Future<Output = Res> + 'static) -> AbortHandle {
         let task = tokio::task::spawn_local(fut);
         let abort = task.abort_handle();
         self.track(abort.clone());
@@ -372,38 +594,65 @@ impl Net {
         tokio::task::spawn_local(async move {
             match task.await {
                 Ok(Err(e)) => net.fail(e),
-                Err(e) if e.is_panic() => net.out.send(Ev::Error("Telegram sent something this client does not understand yet".into())),
+                Err(e) if e.is_panic() => net.send(Ev::Error("Telegram sent something this client does not understand yet".into())),
                 _ => {}
             }
         });
         abort
     }
 
-    fn fail(&self, e: InvocationError) {
+    fn fail(self: &Rc<Self>, e: InvocationError) {
         match &e {
-            InvocationError::Rpc(r) if r.code == 401 && !r.is("SESSION_PASSWORD_NEEDED") && self.store.borrow().account().is_some() => {
-                self.forget();
-                self.out.send(Ev::Error("This device was logged out".into()));
-                self.out.send(Ev::NeedLogin);
+            InvocationError::Rpc(r) if self.logged_in() && !r.is("SESSION_PASSWORD_NEEDED") && (r.code == 401 || r.is("AUTH_KEY_DUPLICATED")) => {
+                self.still_logged_in(e)
             }
             // Not logged in and no way forward: let the user fix the key or the proxy.
-            InvocationError::Rpc(r) if !r.name.starts_with("API_ID") => self.out.send(Ev::Error(explain(&e))),
-            _ if self.store.borrow().account().is_some() => self.out.send(Ev::Error(explain(&e))),
+            InvocationError::Rpc(r) if !r.name.starts_with("API_ID") => self.send(Ev::Error(explain(&e))),
+            _ if self.logged_in() => self.send(Ev::Error(explain(&e))),
             _ => {
                 self.disconnect();
-                self.out.send(Ev::NeedApi);
-                self.out.send(Ev::Error(explain(&e)));
+                self.send(Ev::NeedApi);
+                self.send(Ev::Error(explain(&e)));
             }
         }
     }
 
+    /// Servers that only hold files may refuse us for reasons of their own. Nobody is
+    /// logged out before the account's home server says the same.
+    fn still_logged_in(self: &Rc<Self>, first: InvocationError) {
+        if self.checking.replace(true) {
+            return;
+        }
+        let net = self.clone();
+        let task = tokio::task::spawn_local(async move {
+            let Ok(c) = net.client() else { return };
+            let answer = stubborn(async || c.invoke(&tl::functions::updates::GetState {}).await).await;
+            net.checking.set(false);
+            match answer {
+                Err(InvocationError::Rpc(r)) if r.code == 401 || r.is("AUTH_KEY_DUPLICATED") => {
+                    net.app.tell(Ev::Error(format!("{} was logged out by Telegram or from another device", net.name.borrow())));
+                    net.forget();
+                }
+                _ => net.send(Ev::Error(explain(&first))),
+            }
+        });
+        self.track(task.abort_handle());
+    }
+
     /// Drop every trace of the account, keep settings.
-    fn forget(&self) {
-        self.vault.borrow_mut().account = None;
-        self.peers.borrow_mut().clear();
-        self.notes.borrow_mut().clear();
-        *self.store.borrow_mut() = Arc::new(Store::new(None));
-        self.save();
+    fn forget(self: &Rc<Self>) {
+        let id = self.id.get();
+        self.app.nets.borrow_mut().retain(|n| n.id.get() != id);
+        self.app.vault.borrow_mut().accounts.retain(|a| a.user.0 != id);
+        self.app.save(true);
+        self.send(Ev::Gone);
+        let net = self.clone();
+        // This may be running inside a task that disconnecting ends.
+        tokio::task::spawn_local(async move {
+            net.disconnect();
+            let active = net.app.active.get();
+            net.app.show(active);
+        });
     }
 
     fn run(self: &Rc<Self>, cmd: Cmd) {
@@ -421,88 +670,51 @@ impl Net {
                 }
                 self.guard(async move { net.request_code(&phone).await });
             }
-            Cmd::Setup(phone) => {
-                let proxy = self.vault.borrow().settings.proxy.clone();
-                tokio::task::spawn_local(async move {
-                    match tokio::task::spawn_blocking(move || Portal::start(&proxy, &phone)).await {
-                        Ok(Ok(portal)) => {
-                            *net.portal.borrow_mut() = Some(portal);
-                            net.out.send(Ev::NeedSetupCode);
-                        }
-                        Ok(Err(why)) => net.out.send(Ev::Error(why)),
-                        Err(_) => net.out.send(Ev::Error("The setup failed unexpectedly".into())),
-                    }
-                });
-            }
-            Cmd::SetupCode(code) => {
-                let Some(mut portal) = self.portal.borrow_mut().take() else { return };
-                tokio::task::spawn_local(async move {
-                    let work = move || {
-                        let key = portal.finish(&code);
-                        (portal, key)
-                    };
-                    match tokio::task::spawn_blocking(work).await {
-                        Ok((portal, Ok((id, hash)))) => {
-                            {
-                                let s = &mut net.vault.borrow_mut().settings;
-                                (s.api_id, s.api_hash) = (id, hash.clone());
-                            }
-                            net.save();
-                            net.out.send(Ev::Key(id, hash));
-                            *net.resume.borrow_mut() = Some(portal.phone);
-                            net.connect();
-                        }
-                        Ok((portal, Err(why))) => {
-                            *net.portal.borrow_mut() = Some(portal);
-                            net.out.send(Ev::Error(why));
-                        }
-                        Err(_) => net.out.send(Ev::Error("The setup failed unexpectedly".into())),
-                    }
-                });
-            }
             Cmd::LogOut => {
                 self.guard(async move {
                     // Revoke on the server first; the local key is wiped either way.
                     let result = match net.client() {
-                        Ok(c) => c.sign_out().await.map(drop),
+                        Ok(c) => {
+                            net.end_secrets().await;
+                            c.sign_out().await.map(drop)
+                        }
                         Err(e) => Err(e),
                     };
-                    net.forget();
                     if result.is_err() {
-                        net.out.send(Ev::Error("Local data wiped, but Telegram could not be reached. End this session from another device.".into()));
+                        net.app.tell(Ev::Error("Local data wiped, but Telegram could not be reached. End this session from another device.".into()));
                     }
-                    let again = net.clone();
-                    tokio::task::spawn_local(async move {
-                        again.disconnect();
-                        again.connect();
-                    });
+                    net.forget();
                     Ok(())
                 });
             }
-            Cmd::Image { key, src, side } => {
-                self.track(
-                    tokio::task::spawn_local(async move {
-                        let bytes = net.fetch_image(src).await;
-                        let pixels = match bytes {
-                            Ok(b) => tokio::task::spawn_blocking(move || image::decode(&b, side)).await.ok().flatten(),
-                            Err(_) => None,
-                        };
-                        net.out.send(Ev::Image { key, pixels });
-                    })
-                    .abort_handle(),
-                );
+            Cmd::Image { key, src, from, side } => {
+                let task = tokio::task::spawn_local(async move {
+                    let pixels = net.image(src, from, side).await;
+                    net.send(Ev::Image { key, pixels });
+                });
+                self.track(task.abort_handle());
+            }
+            Cmd::Clip { key, src, from, side, once } => {
+                let task = tokio::task::spawn_local(async move {
+                    let clip = net.clip(src, from, side, once).await;
+                    net.send(Ev::Clip { key, clip });
+                });
+                self.track(task.abort_handle());
             }
             Cmd::Send { chat, tmp, text, reply } => {
                 self.guard(async move {
                     let send = async {
-                        // No link previews: asking for one tells Telegram to fetch the page.
-                        let m = InputMessage::new().text(text).reply_to(reply).link_preview(false).clear_draft(true);
-                        net.client()?.send_message(net.peer(chat)?, m).await
+                        if chat >= SECRET {
+                            return net.send_secret(chat, &text, reply, None).await;
+                        }
+                        // Asking for a preview tells Telegram to fetch the page, so it is off unless wanted.
+                        let m = InputMessage::new().text(text).reply_to(reply).link_preview(net.on(Toggle::LinkPreviews)).clear_draft(true);
+                        Ok(message(&net.client()?.send_message(net.peer(chat)?, m).await?))
                     };
                     match send.await {
-                        Ok(m) => net.out.send(Ev::Sent { chat, tmp, msg: message(&m) }),
+                        Ok(msg) => net.send(Ev::Sent { chat, tmp, msg }),
                         Err(e) => {
-                            net.out.send(Ev::SendFailed { chat, tmp });
+                            net.send(Ev::SendFailed { chat, tmp });
                             return Err(e);
                         }
                     }
@@ -517,32 +729,29 @@ impl Net {
 
     async fn simple(self: Rc<Self>, cmd: Cmd) -> Res {
         let c = self.client()?;
+        let cmd = match self.secret_command(cmd).await? {
+            Some(cmd) => cmd,
+            None => return Ok(()),
+        };
         match cmd {
             Cmd::Code(code) => {
-                let Login::Code(token) = std::mem::take(&mut *self.login.borrow_mut()) else { return Ok(()) };
+                let Pending::Code(token) = std::mem::take(&mut *self.login.borrow_mut()) else { return Ok(()) };
                 let result = c.sign_in(&token, code.trim()).await;
                 if matches!(result, Err(SignInError::InvalidCode)) {
-                    *self.login.borrow_mut() = Login::Code(token);
+                    *self.login.borrow_mut() = Pending::Code(token);
                 }
                 self.signed_in(result).await?;
             }
             Cmd::Password(password) => {
-                let Login::Password(token) = std::mem::take(&mut *self.login.borrow_mut()) else { return Ok(()) };
+                let Pending::Password(token) = std::mem::take(&mut *self.login.borrow_mut()) else { return Ok(()) };
                 let result = c.check_password(token, password).await;
                 self.signed_in(result).await?;
             }
             Cmd::MoreChats => self.load_chats(false).await?,
             Cmd::Search(q) => {
                 let tl::enums::contacts::Found::Found(f) = c.invoke(&tl::functions::contacts::Search { broadcasts: false, bots: false, q, limit: 20 }).await?;
-                let users = f.users.into_iter().map(|u| Peer::User(User::from_raw(&c, u)));
-                let chats = f.chats.into_iter().map(|x| Peer::from_raw(&c, x));
-                let mut list = Vec::new();
-                for p in users.chain(chats) {
-                    if let Ok(Some(r)) = p.to_ref().await {
-                        list.push(self.chat(&p, r).await);
-                    }
-                }
-                self.out.send(Ev::Found(list));
+                let list = self.chats_of(&c, f.users, f.chats).await;
+                self.send(Ev::Found(list));
             }
             Cmd::History { chat, before } => {
                 let mut it = c.iter_messages(self.peer(chat)?).limit(PAGE).offset_id(before);
@@ -551,13 +760,14 @@ impl Net {
                     list.push(message(&m));
                 }
                 let more = list.len() == PAGE;
-                self.out.send(Ev::History { chat, before, list, more });
+                self.send(Ev::History { chat, before, list, more });
             }
-            Cmd::SendFile { chat, path } => self.send_file(&c, chat, path).await?,
-            Cmd::Edit { chat, id, text } => c.edit_message(self.peer(chat)?, id, InputMessage::new().text(text).link_preview(false)).await?,
+            Cmd::Edit { chat, id, text } => {
+                c.edit_message(self.peer(chat)?, id, InputMessage::new().text(text).link_preview(self.on(Toggle::LinkPreviews))).await?
+            }
             Cmd::Delete { chat, id } => {
                 c.delete_messages(self.peer(chat)?, &[id]).await?;
-                self.out.send(Ev::Deleted { chat: Some(chat), ids: vec![id] });
+                self.send(Ev::Deleted { chat: Some(chat), ids: vec![id] });
             }
             Cmd::React { chat, id, emoji } => c.send_reactions(self.peer(chat)?, id, emoji).await?,
             Cmd::Read(chat) => c.mark_as_read(self.peer(chat)?).await?,
@@ -566,33 +776,11 @@ impl Net {
                 c.invoke(&tl::functions::messages::SetTyping { peer: self.peer(chat)?.into(), top_msg_id: None, action }).await?;
             }
             Cmd::Presence(online) => {
-                if self.store.borrow().account().is_some() {
+                if self.logged_in() {
                     c.invoke(&tl::functions::account::UpdateStatus { offline: !online }).await?;
                 }
             }
-            Cmd::Save { media, name } => self.save_media(&c, &media, &name).await?,
-            Cmd::Sponsored(chat) => {
-                let r = c.invoke(&tl::functions::messages::GetSponsoredMessages { peer: self.peer(chat)?.into(), msg_id: None }).await?;
-                let ad = match r {
-                    tl::enums::messages::SponsoredMessages::Messages(m) => m.messages.into_iter().next().map(|m| {
-                        let tl::enums::SponsoredMessage::Message(m) = m;
-                        Sponsored { id: m.random_id, title: m.title, text: m.message, button: m.button_text, url: m.url }
-                    }),
-                    _ => None,
-                };
-                self.out.send(Ev::Sponsored { chat, ad });
-            }
-            Cmd::SponsoredSeen(random_id) => drop(c.invoke(&tl::functions::messages::ViewSponsoredMessage { random_id }).await?),
-            Cmd::SponsoredClicked(random_id) => {
-                c.invoke(&tl::functions::messages::ClickSponsoredMessage { media: false, fullscreen: false, random_id }).await?;
-            }
-            Cmd::LockDown => self.lock_down(&c).await?,
-            Cmd::Devices => self.devices(&c).await?,
-            Cmd::EndDevice(hash) => {
-                c.invoke(&tl::functions::account::ResetAuthorization { hash }).await?;
-                self.devices(&c).await?;
-            }
-            _ => {}
+            cmd => self.manage(&c, cmd).await?,
         }
         Ok(())
     }
@@ -600,31 +788,31 @@ impl Net {
     // ------------------------------------------------------------ login
 
     async fn request_code(&self, phone: &str) -> Res {
-        let (_, hash) = self.key()?;
+        let (_, hash) = self.key().ok_or(InvocationError::Dropped("no API key"))?;
         let token = self.client()?.request_login_code(phone, &hash).await?;
-        *self.login.borrow_mut() = Login::Code(token);
-        self.out.send(Ev::NeedCode);
+        *self.login.borrow_mut() = Pending::Code(token);
+        self.send(Ev::NeedCode);
         Ok(())
     }
 
     async fn signed_in(self: &Rc<Self>, result: Result<User, SignInError>) -> Res {
         match result {
-            Ok(_) => return self.boot().await,
+            Ok(_) => return self.adopt().await,
             Err(SignInError::PasswordRequired(token)) => self.need_password(token),
             Err(SignInError::InvalidPassword(token)) => {
                 self.need_password(token);
-                self.out.send(Ev::Error("Wrong password".into()));
+                self.send(Ev::Error("Wrong password".into()));
             }
             Err(SignInError::InvalidCode) => {
-                self.out.send(Ev::NeedCode);
-                self.out.send(Ev::Error("That code is not valid".into()));
+                self.send(Ev::NeedCode);
+                self.send(Ev::Error("That code is not valid".into()));
             }
             Err(SignInError::SignUpRequired) => {
-                self.out.send(Ev::NeedLogin);
-                self.out.send(Ev::Error("No account for this number. Create one in an official app first.".into()));
+                self.send(Ev::NeedLogin);
+                self.send(Ev::Error("No account for this number. Create one in an official app first.".into()));
             }
             Err(SignInError::Other(e)) => {
-                self.out.send(Ev::NeedLogin);
+                self.send(Ev::NeedLogin);
                 return Err(e);
             }
         }
@@ -633,31 +821,32 @@ impl Net {
 
     fn need_password(&self, token: PasswordToken) {
         let hint = token.hint().unwrap_or_default().to_string();
-        *self.login.borrow_mut() = Login::Password(token);
-        self.out.send(Ev::NeedPassword(hint));
+        *self.login.borrow_mut() = Pending::Password(token);
+        self.send(Ev::NeedPassword(hint));
     }
 
     /// QR login: the phone number never touches this machine.
     async fn qr_login(self: &Rc<Self>) -> Res {
         use tl::enums::auth::LoginToken as T;
         let c = self.client()?;
-        let (api_id, api_hash) = self.key()?;
+        let (api_id, api_hash) = self.key().ok_or(InvocationError::Dropped("no API key"))?;
         let mut guard = self.updates.lock().await;
         loop {
-            let export = tl::functions::auth::ExportLoginToken { api_id, api_hash: api_hash.clone(), except_ids: vec![] };
+            // Whoever is logged in already cannot log in once more.
+            let except_ids = self.app.vault.borrow().accounts.iter().map(|a| a.user.0).collect();
+            let export = tl::functions::auth::ExportLoginToken { api_id, api_hash: api_hash.clone(), except_ids };
             let mut result = c.invoke(&export).await;
             if let Ok(T::MigrateTo(m)) = result {
-                let old = self.store.borrow().home_dc_id().unwrap_or(m.dc_id);
+                let old = self.store.home_dc_id().unwrap_or(m.dc_id);
                 if let Some(pool) = &*self.pool.borrow() {
                     pool.disconnect_from_dc(old);
                 }
-                let store = self.store.borrow().clone();
-                let _ = store.set_home_dc_id(m.dc_id).await;
+                let _ = self.store.set_home_dc_id(m.dc_id).await;
                 result = c.invoke(&tl::functions::auth::ImportLoginToken { token: m.token }).await;
             }
             match result {
                 Ok(T::Token(t)) => {
-                    self.out.send(Ev::Qr(format!("tg://login?token={}", base64url(&t.token))));
+                    self.send(Ev::Qr(format!("tg://login?token={}", base64url(&t.token))));
                     let left = (t.expires as i64 - now()).clamp(5, 30) as u64;
                     if let Some(rx) = guard.as_mut() {
                         let _ = timeout(Duration::from_secs(left), rx.recv()).await;
@@ -665,16 +854,15 @@ impl Net {
                 }
                 Ok(T::Success(s)) => {
                     let tl::enums::auth::Authorization::Authorization(a) = s.authorization else {
-                        self.out.send(Ev::NeedLogin);
+                        self.send(Ev::NeedLogin);
                         return Ok(());
                     };
                     let user = User::from_raw(&c, a.user);
                     let auth = user.to_ref().await.ok().flatten().map(|r| r.auth);
                     let id = user.id().bare_id_unchecked();
-                    let store = self.store.borrow().clone();
-                    let _ = store.cache_peer(PeerInfo::User { id, auth, bot: Some(false), is_self: Some(true) }).await;
+                    let _ = self.store.cache_peer(PeerInfo::User { id, auth, bot: Some(false), is_self: Some(true) }).await;
                     drop(guard);
-                    return self.boot().await;
+                    return self.adopt().await;
                 }
                 Ok(T::MigrateTo(_)) => {}
                 Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
@@ -687,10 +875,42 @@ impl Net {
         }
     }
 
+    /// The login worked: this is a real account now.
+    async fn adopt(self: &Rc<Self>) -> Res {
+        let me = match self.store.account() {
+            Some(a) => a.user.0,
+            None => self.client()?.get_me().await?.id().bare_id_unchecked(),
+        };
+        if self.app.net(me).is_some() {
+            // The login that is already here has the secret chats, so that one stays.
+            let _ = self.client()?.sign_out().await;
+            self.app.tell(Ev::Info("This account is already here".into()));
+            let app = self.app.clone();
+            tokio::task::spawn_local(async move {
+                app.vault.borrow_mut().active = me;
+                app.drop_new();
+            });
+            return Ok(());
+        }
+        *self.api.borrow_mut() = self.key();
+        self.send(Ev::Is(me));
+        self.id.set(me);
+        if self.app.active.get() == 0 {
+            self.app.active.set(me);
+            self.app.vault.borrow_mut().active = me;
+        }
+        self.save();
+        self.app.announce();
+        self.boot().await
+    }
+
     // ------------------------------------------------------------ main state
 
     /// Logged in: listen for updates, then load the first page of chats.
     async fn boot(self: &Rc<Self>) -> Res {
+        if self.api.borrow().is_none() {
+            *self.api.borrow_mut() = self.key();
+        }
         self.save();
         let c = self.client()?;
         if let Some(rx) = self.updates.lock().await.take() {
@@ -699,10 +919,16 @@ impl Net {
             self.guard(async move { net.listen(client, rx).await });
         }
         let me = stubborn(async || c.get_me().await).await?;
-        self.out.send(Ev::Link(Link::Online));
-        self.out.send(Ev::Ready { name: me.full_name() });
+        self.send(Ev::Link(Link::Online));
+        self.send(Ev::Ready { name: me.full_name() });
+        if *self.name.borrow() != me.full_name() {
+            *self.name.borrow_mut() = me.full_name();
+            self.save();
+            self.app.announce();
+        }
         self.load_mute_defaults(&c).await;
-        stubborn(async || self.load_chats(true).await).await
+        stubborn(async || self.load_chats(true).await).await?;
+        self.catch_up_secrets().await
     }
 
     async fn load_mute_defaults(&self, c: &Client) {
@@ -731,10 +957,12 @@ impl Net {
                 break;
             };
             let tl::enums::Dialog::Dialog(raw) = &d.raw else { continue };
-            self.notes.borrow_mut().insert(d.peer.id().bot_api_dialog_id_unchecked(), Note::of(raw));
+            self.marks.borrow_mut().insert(d.peer.id().bot_api_dialog_id_unchecked(), Mark::of(raw));
             let mut chat = self.chat(&d.peer, d.peer_ref()).await;
             chat.unread = raw.unread_count.max(raw.unread_mark as i32);
             chat.read_out = raw.read_outbox_max_id;
+            // An empty chat is still a chat.
+            chat.date = 1;
             if let Some(m) = &d.last_message {
                 let m = message(m);
                 (chat.date, chat.last) = (m.date, m.id);
@@ -745,7 +973,10 @@ impl Net {
         if !more {
             *guard = None;
         }
-        self.out.send(Ev::Chats { list, reset, more });
+        if reset {
+            list.extend(self.secrets.borrow().iter().map(|s| self.secret_chat(s)));
+        }
+        self.send(Ev::Chats { list, reset, more });
         Ok(())
     }
 
@@ -759,16 +990,45 @@ impl Net {
         }
     }
 
+    /// Remember a change that was made here, before the server repeats it.
+    pub fn mark(&self, chat: ChatId, tweak: &Tweak) {
+        let mut marks = self.marks.borrow_mut();
+        // Chats that were never asked about stay unknown.
+        let Some(m) = marks.get_mut(&chat) else { return };
+        match tweak {
+            Tweak::Pin(on) => m.pinned = *on,
+            Tweak::Archive(on) => m.archived = *on,
+            Tweak::Mute(until) => m.until = Some(*until),
+            _ => {}
+        }
+    }
+
+    pub async fn chats_of(&self, c: &Client, users: Vec<tl::enums::User>, chats: Vec<tl::enums::Chat>) -> Vec<Chat> {
+        let users = users.into_iter().map(|u| Peer::User(User::from_raw(c, u)));
+        let chats = chats.into_iter().map(|x| Peer::from_raw(c, x));
+        let mut list = Vec::new();
+        for p in users.chain(chats) {
+            if let Ok(Some(r)) = p.to_ref().await {
+                list.push(self.chat(&p, r).await);
+            }
+        }
+        list
+    }
+
     async fn chat(&self, p: &Peer, r: PeerRef) -> Chat {
         let id = p.id().bot_api_dialog_id_unchecked();
         self.peers.borrow_mut().insert(id, r);
         let mut kind = Kind::Group;
         let mut name = p.name().unwrap_or("Deleted account").to_string();
         let mut status = String::new();
+        let (mut bot, mut admin, mut left) = (false, false, false);
         let can_send;
+        // Changing the title and removing people usually go together.
+        let runs = |r: &Option<tl::enums::ChatAdminRights>| matches!(r, Some(tl::enums::ChatAdminRights::Rights(r)) if r.change_info || r.ban_users);
         match p {
             Peer::User(u) => {
                 kind = if u.is_self() { Kind::Saved } else { Kind::User };
+                bot = u.is_bot();
                 if u.is_self() {
                     name = "Saved Messages".into();
                 } else if !u.full_name().is_empty() {
@@ -776,7 +1036,7 @@ impl Net {
                 }
                 status = if u.is_self() {
                     "Your cloud notes".into()
-                } else if u.is_bot() {
+                } else if bot {
                     "bot".into()
                 } else {
                     last_seen(u.status())
@@ -788,10 +1048,12 @@ impl Net {
                 match &g.raw {
                     tl::enums::Chat::Chat(c) => {
                         status = members(Some(c.participants_count));
+                        admin = c.creator || runs(&c.admin_rights);
                         can_send = !c.left && !c.deactivated && (c.creator || c.admin_rights.is_some() || !banned(&c.default_banned_rights));
                     }
                     tl::enums::Chat::Channel(c) => {
                         status = members(c.participants_count);
+                        (admin, left) = (c.creator || runs(&c.admin_rights), c.left);
                         let restricted = banned(&c.banned_rights) || banned(&c.default_banned_rights);
                         can_send = !(c.left && c.join_to_send) && (c.creator || c.admin_rights.is_some() || !restricted);
                     }
@@ -800,13 +1062,14 @@ impl Net {
             }
             Peer::Channel(c) => {
                 kind = Kind::Channel;
+                (admin, left) = (c.raw.creator || runs(&c.raw.admin_rights), c.raw.left);
                 status = c.raw.participants_count.map_or("channel".into(), |n| format!("{} subscribers", thousands(n)));
                 can_send = c.raw.creator || c.admin_rights().is_some_and(|r| r.post_messages);
             }
             Peer::Community(_) => can_send = false,
         }
-        let note = self.notes.borrow().get(&id).copied().unwrap_or_default();
-        Chat {
+        let mark = self.marks.borrow().get(&id).copied().unwrap_or_default();
+        let chat = Chat {
             id,
             kind,
             name,
@@ -814,20 +1077,25 @@ impl Net {
             preview: String::new(),
             date: 0,
             unread: 0,
-            pinned: note.pinned,
-            archived: note.archived,
-            muted: self.muted(kind, note.until),
+            pinned: mark.pinned,
+            archived: mark.archived,
+            muted: self.muted(kind, mark.until),
             can_send,
             status,
+            bot,
+            admin,
+            left,
             read_out: 0,
             last: 0,
             photo: if kind == Kind::Saved { None } else { p.photo(false).await.ok().flatten() },
-        }
+        };
+        self.known.borrow_mut().insert(id, chat.clone());
+        chat
     }
 
     /// The first message in a chat further down the list: ask whether it is muted before it pops up.
     async fn look_up(&self, id: ChatId, peer: PeerRef) -> Option<tl::types::Dialog> {
-        if self.notes.borrow().contains_key(&id) {
+        if self.marks.borrow().contains_key(&id) {
             return None;
         }
         let peer = tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: peer.into() });
@@ -835,7 +1103,7 @@ impl Net {
         let c = self.client().ok()?;
         let tl::enums::messages::PeerDialogs::Dialogs(d) = timeout(Duration::from_secs(5), c.invoke(&ask)).await.ok()?.ok()?;
         let tl::enums::Dialog::Dialog(d) = d.dialogs.into_iter().next()? else { return None };
-        self.notes.borrow_mut().insert(id, Note::of(&d));
+        self.marks.borrow_mut().insert(id, Mark::of(&d));
         Some(d)
     }
 
@@ -851,7 +1119,7 @@ impl Net {
                 Err(e @ InvocationError::Rpc(_)) if matches!(&e, InvocationError::Rpc(r) if r.code == 401) => return Err(e),
                 Err(InvocationError::Dropped(_)) => return Ok(()),
                 Err(_) => {
-                    self.out.send(Ev::Link(Link::Connecting));
+                    self.send(Ev::Link(Link::Connecting));
                     loop {
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         delay = (delay * 2).min(60);
@@ -859,12 +1127,31 @@ impl Net {
                             break;
                         }
                     }
-                    self.out.send(Ev::Link(Link::Online));
+                    self.send(Ev::Link(Link::Online));
                     // Listening goes on even if the connection is already gone again.
                     let _ = self.load_chats(true).await;
+                    let _ = self.catch_up_secrets().await;
                 }
             }
         }
+    }
+
+    /// The chat a message belongs to. Short updates only carry its number, for example
+    /// when this account writes something on another device.
+    async fn chat_of(&self, m: &grammers_client::message::Message) -> Option<Chat> {
+        let id = m.peer_id().bot_api_dialog_id_unchecked();
+        if let (Some(p), Ok(Some(r))) = (m.peer(), m.peer_ref().await) {
+            let dialog = self.look_up(id, r).await;
+            let mut chat = self.chat(p, r).await;
+            if let Some(d) = dialog {
+                (chat.unread, chat.read_out) = (d.unread_count, d.read_outbox_max_id);
+            }
+            return Some(chat);
+        }
+        let mut chat = self.known.borrow().get(&id).cloned()?;
+        let mark = self.marks.borrow().get(&id).copied().unwrap_or_default();
+        (chat.pinned, chat.archived, chat.muted) = (mark.pinned, mark.archived, self.muted(chat.kind, mark.until));
+        Some(chat)
     }
 
     async fn update(self: &Rc<Self>, update: Update) {
@@ -873,21 +1160,17 @@ impl Net {
         let channel = |id: i64| PeerId::channel_unchecked(id).bot_api_dialog_id_unchecked();
         let ev = match update {
             Update::NewMessage(m) => {
-                let msg = message(&m);
-                let id = m.peer_id().bot_api_dialog_id_unchecked();
-                let chat = match (m.peer(), m.peer_ref().await) {
-                    (Some(p), Ok(Some(r))) => {
-                        let dialog = self.look_up(id, r).await;
-                        let mut chat = self.chat(p, r).await;
-                        if let Some(d) = dialog {
-                            (chat.unread, chat.read_out) = (d.unread_count, d.read_outbox_max_id);
-                        }
-                        chat
-                    }
-                    // The server referenced a chat we know nothing about yet.
-                    _ if !self.peers.borrow().contains_key(&id) => return,
-                    _ => return self.out.send(Ev::Info(format!("New message in {}", m.peer().and_then(|p| p.name()).unwrap_or("a chat")))),
+                let mut msg = message(&m);
+                let Some(chat) = self.chat_of(&m).await else {
+                    // From somewhere we know nothing about: the list will tell.
+                    let _ = self.load_chats(true).await;
+                    return;
                 };
+                if msg.sender.is_empty()
+                    && let Some(who) = self.known.borrow().get(&msg.sender_id)
+                {
+                    msg.sender = who.name.clone();
+                }
                 Ev::New { chat: Chat { date: msg.date, last: msg.id, preview: preview(&msg, chat.kind), ..chat }, msg }
             }
             Update::MessageEdited(m) => Ev::Edited { chat: m.peer_id().bot_api_dialog_id_unchecked(), msg: message(&m) },
@@ -901,6 +1184,16 @@ impl Net {
                 U::ReadHistoryOutbox(r) => Ev::ReadOut { chat: id_of(&r.peer), max: r.max_id },
                 U::ReadChannelOutbox(r) => Ev::ReadOut { chat: channel(r.channel_id), max: r.max_id },
                 U::UserStatus(s) => Ev::Status { chat: s.user_id, text: last_seen(&s.status) },
+                U::DialogPinned(p) => {
+                    let tl::enums::DialogPeer::Peer(d) = &p.peer else { return };
+                    let chat = id_of(&d.peer);
+                    self.mark(chat, &Tweak::Pin(p.pinned));
+                    Ev::Pinned { chat, on: p.pinned }
+                }
+                U::DialogUnreadMark(p) if p.unread => {
+                    let tl::enums::DialogPeer::Peer(d) = &p.peer else { return };
+                    Ev::ReadIn { chat: id_of(&d.peer), unread: 1 }
+                }
                 U::NotifySettings(n) => {
                     let tl::enums::PeerNotifySettings::Settings(s) = &n.notify_settings;
                     let tl::enums::NotifyPeer::Peer(p) = &n.peer else {
@@ -911,159 +1204,40 @@ impl Net {
                         return;
                     };
                     let chat = id_of(&p.peer);
-                    if let Some(note) = self.notes.borrow_mut().get_mut(&chat) {
-                        note.until = s.mute_until;
+                    if let Some(mark) = self.marks.borrow_mut().get_mut(&chat) {
+                        mark.until = s.mute_until;
                     }
-                    let kind = match &p.peer {
+                    let kind = self.known.borrow().get(&chat).map(|c| c.kind).unwrap_or(match &p.peer {
                         tl::enums::Peer::User(_) => Kind::User,
                         tl::enums::Peer::Chat(_) => Kind::Group,
-                        // Large groups count as channels here; the next message in one corrects it.
                         tl::enums::Peer::Channel(_) => Kind::Channel,
-                    };
+                    });
                     Ev::Muted { chat, on: self.muted(kind, s.mute_until) }
                 }
                 U::FolderPeers(f) => {
-                    let mut notes = self.notes.borrow_mut();
                     for tl::enums::FolderPeer::Peer(p) in &f.folder_peers {
-                        if let Some(note) = notes.get_mut(&id_of(&p.peer)) {
-                            note.archived = p.folder_id == 1;
-                        }
+                        let (chat, on) = (id_of(&p.peer), p.folder_id == 1);
+                        self.mark(chat, &Tweak::Archive(on));
+                        self.send(Ev::Archived { chat, on });
                     }
                     return;
                 }
                 U::MessageReactions(r) => Ev::Reactions { chat: id_of(&r.peer), id: r.msg_id, text: reactions(&r.reactions) },
+                U::NewEncryptedMessage(m) => return self.secret_arrived(vec![m.message.clone()], Some(m.qts)).await,
+                U::Encryption(e) => return self.secret_changed(e.chat.clone()).await,
+                U::EncryptedMessagesRead(r) => return self.secret_seen(r.chat_id, r.max_date as i64),
+                U::EncryptedChatTyping(t) => Ev::Typing(secret_id(t.chat_id)),
                 _ => return,
             },
         };
         if !matches!(ev, Ev::Typing(0)) {
-            self.out.send(ev);
+            self.send(ev);
         }
-    }
-
-    // ------------------------------------------------------------ files
-
-    async fn fetch_image(&self, src: ImageSrc) -> Res<Vec<u8>> {
-        let _permit = self.downloads.acquire().await;
-        let c = self.client()?;
-        let mut it = match &src {
-            ImageSrc::Avatar(p) => c.iter_download(p),
-            ImageSrc::Size(s) => c.iter_download(s),
-            ImageSrc::Full(m) => c.iter_download(&**m),
-        };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = it.next().await? {
-            bytes.extend(chunk);
-            if bytes.len() > MAX_IMAGE {
-                return Err(InvocationError::Dropped("image too large"));
-            }
-        }
-        Ok(bytes)
-    }
-
-    async fn save_media(&self, c: &Client, media: &Media, name: &str) -> Res {
-        let dir = downloads_dir().ok_or(InvocationError::Dropped("no Downloads folder"))?;
-        let path = files::free_path(&dir, name);
-        let part = path.with_added_extension("part");
-        let result = self.write_media(c, media, name, &part).await;
-        if result.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        result?;
-        std::fs::rename(&part, &path)?;
-        // FAT drives have no alternate streams; that must not fail the download.
-        let _ = files::mark_of_the_web(&path);
-        self.out.send(Ev::Saved(path));
-        Ok(())
-    }
-
-    async fn write_media(&self, c: &Client, media: &Media, name: &str, part: &Path) -> Res {
-        use tokio::io::AsyncWriteExt;
-        let total = Downloadable::size(media).unwrap_or(0).max(1);
-        let mut file = tokio::fs::File::create_new(part).await?;
-        let mut it = c.iter_download(media).chunk_size(512 * 1024);
-        let (mut done, mut shown) = (0, 0);
-        self.out.send(Ev::Progress { name: name.into(), percent: 0 });
-        while let Some(chunk) = it.next().await? {
-            file.write_all(&chunk).await?;
-            done += chunk.len();
-            let percent = (done * 100 / total).min(100) as u8;
-            if percent > shown {
-                shown = percent;
-                self.out.send(Ev::Progress { name: name.into(), percent });
-            }
-        }
-        file.flush().await?;
-        Ok(())
-    }
-
-    async fn send_file(&self, c: &Client, chat: ChatId, path: PathBuf) -> Res {
-        let peer = self.peer(chat)?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        self.out.send(Ev::Info(format!("Sending {name}")));
-        let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let msg = if matches!(&ext[..], "jpg" | "jpeg" | "png") {
-            // Never send a photo that may still carry location data.
-            let small = tokio::fs::metadata(&path).await?.len() < 200 << 20;
-            let clean = if small { files::strip_metadata(&tokio::fs::read(&path).await?) } else { None };
-            let Some(bytes) = clean else {
-                self.out.send(Ev::Error("Photo not sent: its hidden data could not be removed".into()));
-                return Ok(());
-            };
-            // Camera file names carry dates and counters, so they are dropped too.
-            let up = c.upload_stream(&mut &bytes[..], bytes.len(), format!("photo.{ext}")).await?;
-            // Telegram accepts photos up to 10 MB; larger ones go as a file.
-            if bytes.len() < 10 << 20 { InputMessage::new().photo(up) } else { InputMessage::new().document(up) }
-        } else {
-            let up: Uploaded = c.upload_file(&path).await?;
-            InputMessage::new().document(up)
-        };
-        let sent = c.send_message(peer, msg).await?;
-        self.out.send(Ev::Sent { chat, tmp: 0, msg: message(&sent) });
-        Ok(())
-    }
-
-    // ------------------------------------------------------------ privacy
-
-    /// Apply Telegram's own strictest sensible privacy settings to the account.
-    async fn lock_down(&self, c: &Client) -> Res {
-        use tl::enums::{InputPrivacyKey as K, InputPrivacyRule as R};
-        let nobody = || vec![R::InputPrivacyValueDisallowAll];
-        let contacts = || vec![R::InputPrivacyValueAllowContacts, R::InputPrivacyValueDisallowAll];
-        for (key, rules) in [
-            (K::PhoneNumber, nobody()),
-            (K::AddedByPhone, contacts()),
-            (K::StatusTimestamp, nobody()),
-            (K::Forwards, nobody()),
-            (K::PhoneP2P, nobody()),
-            (K::ProfilePhoto, contacts()),
-            (K::About, contacts()),
-            (K::Birthday, nobody()),
-            (K::ChatInvite, contacts()),
-            (K::PhoneCall, contacts()),
-        ] {
-            c.invoke(&tl::functions::account::SetPrivacy { key, rules }).await?;
-        }
-        self.out.send(Ev::Info("Account locked down".into()));
-        Ok(())
-    }
-
-    async fn devices(&self, c: &Client) -> Res {
-        let tl::enums::account::Authorizations::Authorizations(a) = c.invoke(&tl::functions::account::GetAuthorizations {}).await?;
-        let list = a.authorizations.into_iter().map(|tl::enums::Authorization::Authorization(a)| Device {
-            hash: a.hash,
-            current: a.current,
-            name: format!("{} · {}", a.app_name, a.device_model),
-            place: format!("{} · {}", a.country, a.ip),
-        });
-        self.out.send(Ev::Devices(list.collect()));
-        Ok(())
     }
 }
 
-// ---------------------------------------------------------------- conversions
-
 /// Keep asking while the network is down, less and less often. A refusal is final.
-async fn stubborn<T>(ask: impl AsyncFn() -> Res<T>) -> Res<T> {
+pub async fn stubborn<T>(ask: impl AsyncFn() -> Res<T>) -> Res<T> {
     let mut wait = 5;
     loop {
         match ask().await {
@@ -1071,298 +1245,6 @@ async fn stubborn<T>(ask: impl AsyncFn() -> Res<T>) -> Res<T> {
             result => return result,
         }
         wait = (wait * 2).min(60);
-    }
-}
-
-pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
-fn downloads_dir() -> Option<PathBuf> {
-    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
-    unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
-        let path = p.to_string().ok().map(PathBuf::from);
-        CoTaskMemFree(Some(p.0 as _));
-        path
-    }
-}
-
-/// Turn an API error into something a person can act on.
-fn explain(e: &InvocationError) -> String {
-    match e {
-        InvocationError::Rpc(r) => match (&r.name[..], r.value) {
-            ("FLOOD_WAIT" | "SLOWMODE_WAIT" | "FLOOD_PREMIUM_WAIT", Some(s)) => format!("Too fast. Telegram asks to wait {}.", wait(s)),
-            ("API_ID_INVALID", _) => "Telegram rejected the API ID or hash".into(),
-            ("API_ID_PUBLISHED_FLOOD", _) => "Telegram has blocked this public API ID".into(),
-            ("PHONE_NUMBER_INVALID", _) => "That phone number is not valid".into(),
-            ("PHONE_NUMBER_BANNED", _) => "Telegram has banned this phone number".into(),
-            ("PEER_FLOOD", _) => "Telegram limited this account from messaging strangers".into(),
-            ("CHAT_WRITE_FORBIDDEN" | "USER_BANNED_IN_CHANNEL", _) => "You cannot write here".into(),
-            ("MESSAGE_DELETE_FORBIDDEN", _) => "You cannot delete this message".into(),
-            ("FRESH_RESET_AUTHORISATION_FORBIDDEN", _) => "New logins must wait 24 hours before ending other sessions".into(),
-            (name, _) => format!("Telegram said: {}", name.replace('_', " ").to_lowercase()),
-        },
-        InvocationError::Io(e) if e.kind() == io::ErrorKind::NotFound => "File not found".into(),
-        InvocationError::Io(_) => "No connection to Telegram".into(),
-        InvocationError::Dropped(why) => format!("Request cancelled: {why}"),
-        _ => "Telegram sent an unexpected reply".into(),
-    }
-}
-
-fn wait(secs: u32) -> String {
-    match secs {
-        0..120 => format!("{secs} seconds"),
-        120..7200 => format!("{} minutes", secs.div_ceil(60)),
-        _ => format!("{} hours", secs.div_ceil(3600)),
-    }
-}
-
-fn typing(chat: ChatId, action: &tl::enums::SendMessageAction) -> Ev {
-    Ev::Typing(if matches!(action, tl::enums::SendMessageAction::SendMessageCancelAction) { 0 } else { chat })
-}
-
-fn members(n: Option<i32>) -> String {
-    n.map_or("group".into(), |n| format!("{} members", thousands(n)))
-}
-
-fn thousands(n: i32) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(' ');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn last_seen(s: &tl::enums::UserStatus) -> String {
-    use tl::enums::UserStatus as S;
-    match s {
-        S::Online(o) if o.expires as i64 > now() => "online".into(),
-        S::Offline(tl::types::UserStatusOffline { was_online: t }) | S::Online(tl::types::UserStatusOnline { expires: t }) => {
-            match (now() - *t as i64).max(0) / 60 {
-                0 => "last seen just now".into(),
-                m @ 1..60 => format!("last seen {m} min ago"),
-                m @ 60..1440 => format!("last seen {} h ago", m / 60),
-                m => format!("last seen {} d ago", m / 1440),
-            }
-        }
-        S::Recently(_) => "last seen recently".into(),
-        S::LastWeek(_) => "last seen within a week".into(),
-        S::LastMonth(_) => "last seen within a month".into(),
-        S::Empty => "last seen a long time ago".into(),
-    }
-}
-
-fn reactions(r: &tl::enums::MessageReactions) -> String {
-    let tl::enums::MessageReactions::Reactions(r) = r;
-    let parts = r.results.iter().map(|tl::enums::ReactionCount::Count(c)| {
-        let emoji = match &c.reaction {
-            tl::enums::Reaction::Emoji(e) => &e.emoticon[..],
-            _ => "⭐",
-        };
-        format!("{emoji} {}", c.count)
-    });
-    parts.collect::<Vec<_>>().join("   ")
-}
-
-pub fn preview(m: &Msg, kind: Kind) -> String {
-    let what = match &m.media {
-        Some(a) if m.text.is_empty() => match a.kind {
-            MediaKind::Sticker => format!("{} Sticker", a.title),
-            MediaKind::Photo => "Photo".into(),
-            _ => a.title.clone(),
-        },
-        _ => m.text.chars().take(160).map(|c| if c == '\n' { ' ' } else { c }).collect(),
-    };
-    match kind {
-        _ if m.service => what,
-        Kind::Saved | Kind::Channel => what,
-        _ if m.out => format!("You: {what}"),
-        Kind::Group if !m.sender.is_empty() => format!("{}: {what}", m.sender),
-        _ => what,
-    }
-}
-
-fn message(m: &Message) -> Msg {
-    let mut out = Msg {
-        id: m.id(),
-        out: m.outgoing(),
-        silent: m.silent(),
-        sender: m.sender().and_then(|p| p.name()).unwrap_or_default().to_string(),
-        sender_id: m.sender_id().and_then(|p| p.bot_api_dialog_id()).unwrap_or(0),
-        text: m.text().to_string(),
-        date: m.date().as_second(),
-        edited: m.edit_date().is_some() && !m.edit_hide(),
-        reply_to: m.reply_to_message_id(),
-        views: m.view_count(),
-        ..Default::default()
-    };
-    if let Some(action) = m.action() {
-        out.service = true;
-        out.text = service_text(action, &out.sender);
-        return out;
-    }
-    if let Some(tl::enums::MessageFwdHeader::Header(f)) = m.forward_header() {
-        out.forwarded = Some(f.from_name.or(f.post_author).unwrap_or_default());
-    }
-    if let tl::enums::Message::Message(raw) = &m.raw {
-        out.protected = raw.noforwards;
-        out.reactions = raw.reactions.as_ref().map(reactions).unwrap_or_default();
-    }
-    out.entities = m.fmt_entities().into_iter().flatten().filter_map(entity).collect();
-    match m.media() {
-        Some(Media::WebPage(w)) => {
-            if let tl::enums::WebPage::Page(p) = &w.raw.webpage {
-                let parts = [p.site_name.as_deref(), p.title.as_deref(), p.description.as_deref()];
-                let text = parts.into_iter().flatten().collect::<Vec<_>>().join("\n");
-                out.web = (!text.is_empty()).then(|| text.chars().take(240).collect());
-            }
-        }
-        Some(media) => match attachment(media) {
-            Ok(a) => out.media = Some(a),
-            Err(label) => out.text = if out.text.is_empty() { label } else { format!("{label}\n{}", out.text) },
-        },
-        None => {}
-    }
-    if out.text.is_empty() && out.media.is_none() {
-        out.text = "This message type is not supported here yet. Open it in an official app.".into();
-    } else if out.media.is_none() && m.media().is_some() && !out.entities.is_empty() && out.web.is_none() {
-        // A label was prepended, so entity offsets no longer line up.
-        out.entities.clear();
-    }
-    out
-}
-
-fn service_text(action: &tl::enums::MessageAction, who: &str) -> String {
-    use tl::enums::MessageAction as A;
-    let who = if who.is_empty() { "Someone" } else { who };
-    match action {
-        A::ChatCreate(a) => format!("{who} created “{}”", a.title),
-        A::ChannelCreate(_) => "Channel created".into(),
-        A::ChatEditTitle(a) => format!("{who} renamed the chat to “{}”", a.title),
-        A::ChatEditPhoto(_) => format!("{who} changed the photo"),
-        A::ChatAddUser(_) | A::ChatJoinedByLink(_) | A::ChatJoinedByRequest => format!("{who} joined"),
-        A::ChatDeleteUser(_) => format!("{who} left or was removed"),
-        A::PinMessage => format!("{who} pinned a message"),
-        A::PhoneCall(c) => match c.duration {
-            Some(s) => format!("Call · {}:{:02}", s / 60, s % 60),
-            None => "Missed call".into(),
-        },
-        A::ContactSignUp => format!("{who} joined Telegram"),
-        A::SetMessagesTtl(t) if t.period == 0 => "Auto-delete is off".into(),
-        A::SetMessagesTtl(t) => format!("Messages auto-delete after {} h", t.period / 3600),
-        _ => format!("{who} updated the chat"),
-    }
-}
-
-fn entity(e: &tl::enums::MessageEntity) -> Option<Entity> {
-    use tl::enums::MessageEntity as E;
-    let (start, len, style) = match e {
-        E::Bold(e) => (e.offset, e.length, Style::Bold),
-        E::Italic(e) => (e.offset, e.length, Style::Italic),
-        E::Underline(e) => (e.offset, e.length, Style::Underline),
-        E::Strike(e) => (e.offset, e.length, Style::Strike),
-        E::Code(e) => (e.offset, e.length, Style::Code),
-        E::Pre(e) => (e.offset, e.length, Style::Code),
-        E::Spoiler(e) => (e.offset, e.length, Style::Spoiler),
-        E::Url(e) => (e.offset, e.length, Style::Link(None)),
-        E::TextUrl(e) => (e.offset, e.length, Style::Link(Some(e.url.clone()))),
-        _ => return None,
-    };
-    Some(Entity { start: start.try_into().ok()?, len: len.try_into().ok()?, style })
-}
-
-/// Media we can show, or a label for the kinds we cannot.
-fn attachment(media: Media) -> Result<Attachment, String> {
-    const ONCE: &str = "🔥 View-once media. Open it on your phone.";
-    let pick = |thumbs: Vec<PhotoSize>, want: i32| {
-        let side = |s: &PhotoSize| match s {
-            PhotoSize::Size(s) => Some((s.width, s.height)),
-            PhotoSize::Progressive(s) => Some((s.width, s.height)),
-            PhotoSize::Cached(s) => Some((s.width, s.height)),
-            _ => None,
-        };
-        // Smallest size that is big enough, otherwise the largest one.
-        let mut sizes: Vec<_> = thumbs.into_iter().filter_map(|s| side(&s).map(|d| (d, s))).collect();
-        sizes.sort_by_key(|((w, h), _)| w.max(h).to_owned());
-        let i = sizes.iter().position(|((w, h), _)| *w.max(h) >= want).unwrap_or(sizes.len().saturating_sub(1));
-        (i < sizes.len()).then(|| sizes.swap_remove(i))
-    };
-    let (kind, id, w, h, title, detail, image) = match &media {
-        Media::Photo(p) => {
-            if p.ttl_seconds().is_some() {
-                return Err(ONCE.into());
-            }
-            let ((w, h), size) = pick(p.thumbs(), 700).ok_or("Photo expired")?;
-            (MediaKind::Photo, p.id(), w, h, "Photo".into(), String::new(), Some(ImageSrc::Size(size)))
-        }
-        Media::Sticker(s) => {
-            let d = &s.document;
-            let (w, h) = d.resolution().unwrap_or((512, 512));
-            // Animated formats fall back to their still thumbnail.
-            let image = if d.mime_type() == Some("image/webp") {
-                Some(ImageSrc::Full(Arc::new(media.clone())))
-            } else {
-                pick(d.thumbs(), 256).map(|(_, s)| ImageSrc::Size(s))
-            };
-            (MediaKind::Sticker, d.id(), w, h, s.emoji().to_string(), String::new(), image)
-        }
-        Media::Document(d) => {
-            if d.raw.ttl_seconds.is_some() {
-                return Err(ONCE.into());
-            }
-            if !matches!(d.raw.document, Some(tl::enums::Document::Document(_))) {
-                return Err("File expired".into());
-            }
-            let length = d.duration().map(|s| format!("{}:{:02} · ", s as i64 / 60, s as i64 % 60)).unwrap_or_default();
-            let detail = format!("{length}{}", size_text(d.size().unwrap_or(0)));
-            let mime = d.mime_type().unwrap_or_default();
-            let named = |fallback: &str| d.name().filter(|n| !n.is_empty()).unwrap_or(fallback).to_string();
-            if mime.starts_with("video/") {
-                let (w, h) = d.resolution().unwrap_or((320, 180));
-                let title = if d.is_animated() { "GIF" } else { "Video" };
-                (MediaKind::Video, d.id(), w, h, title.into(), detail, pick(d.thumbs(), 320).map(|(_, s)| ImageSrc::Size(s)))
-            } else {
-                let title = if d.raw.voice { "Voice message".into() } else { named("File") };
-                (MediaKind::File, d.id(), 0, 0, title, detail, None)
-            }
-        }
-        Media::Poll(p) => {
-            let tl::enums::TextWithEntities::Entities(q) = &p.raw.question;
-            return Err(format!("📊 Poll: {}", q.text));
-        }
-        Media::Contact(c) => return Err(format!("👤 {} {}", c.raw.first_name, c.raw.last_name)),
-        Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_) => return Err("📍 Location".into()),
-        Media::Dice(d) => return Err(format!("{} {}", d.raw.emoticon, d.raw.value)),
-        _ => return Err("Unsupported attachment".into()),
-    };
-    Ok(Attachment { kind, id, w: w.max(1), h: h.max(1), title, detail, image, media: Arc::new(media) })
-}
-
-/// Name to save an attachment under.
-pub fn file_name(a: &Attachment) -> String {
-    if let Media::Document(d) = &*a.media
-        && let Some(n) = d.name().filter(|n| !n.is_empty())
-    {
-        return n.into();
-    }
-    match (a.kind, &*a.media) {
-        (MediaKind::Photo, _) => "photo.jpg".into(),
-        (MediaKind::Video, _) => "video.mp4".into(),
-        (_, Media::Document(d)) if d.raw.voice => "voice.ogg".into(),
-        _ => "file".into(),
-    }
-}
-
-pub fn size_text(n: usize) -> String {
-    match n {
-        0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{} KB", n / 1024),
-        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
     }
 }
 
@@ -1406,27 +1288,6 @@ mod tests {
         assert_eq!(parse_proxy("1.2.3.4"), None);
     }
 
-    #[test]
-    fn numbers_read_well() {
-        assert_eq!(thousands(1234567), "1 234 567");
-        assert_eq!(thousands(12), "12");
-        assert_eq!(size_text(1536), "1 KB");
-    }
-
-    #[test]
-    fn store_exports_only_the_account() {
-        let key = DcKey { id: 2, v4: "1.1.1.1:443".parse().unwrap(), v6: "[::1]:443".parse().unwrap(), key: [7; 256] };
-        let account = Account { home_dc: 2, user: (5, 6), keys: vec![key] };
-        let store = Store::new(Some(&account));
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        rt.block_on(async {
-            store.cache_peer(PeerInfo::User { id: 99, auth: None, bot: None, is_self: None }).await.unwrap();
-            assert!(store.peer(PeerId::self_user()).await.unwrap().is_some());
-        });
-        assert_eq!(store.account(), Some(account));
-        assert_eq!(Store::new(None).account(), None);
-    }
-
     /// Talks to the real servers with a deliberately invalid API id: proves key
     /// exchange, encryption and RPC work without needing anyone's account.
     #[test]
@@ -1442,7 +1303,7 @@ mod tests {
             let result = timeout(Duration::from_secs(20), client.invoke(&tl::functions::help::GetNearestDc {})).await.expect("timeout");
             println!("reply: {result:?}");
             match result {
-                Ok(_) => assert!(store.0.lock().unwrap().0.dc_options.values().any(|d| d.auth_key.is_some())),
+                Ok(_) => assert!(store.has_key()),
                 Err(e) => assert!(e.is("CONNECTION_API_ID_INVALID") || e.is("API_ID_INVALID"), "{e}"),
             }
         });

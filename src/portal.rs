@@ -1,23 +1,15 @@
 //! Sets up the user's own API key at my.telegram.org, so that logging in only
-//! takes a phone number and codes. One small HTTPS client, used once and then
+//! takes a phone number and codes. Used once and then
 //! gone: no browser, no background requests, no automatic retries.
 
-use std::{
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
-    time::Duration,
-};
+use std::io;
 
-use schannel::{
-    schannel_cred::{Direction, SchannelCred},
-    tls_stream::{Builder, HandshakeError},
+use crate::{
+    vault::find_key,
+    web::{self, Reply},
 };
-
-use crate::vault::find_key;
 
 const HOST: &str = "my.telegram.org";
-const WAIT: Duration = Duration::from_secs(20);
-const MAX_REPLY: u64 = 4 << 20;
 
 /// An error worded for the person logging in.
 pub type Res<T> = Result<T, String>;
@@ -32,20 +24,11 @@ pub struct Portal {
     cookies: Vec<(String, String)>,
 }
 
-struct Reply {
-    status: u16,
-    body: String,
-}
-
 impl Portal {
     /// Ask Telegram to message a confirmation code to the account.
     pub fn start(proxy: &str, phone: &str) -> Res<Self> {
-        let proxy = match proxy {
-            "" => None,
-            // Never fall back to a direct connection.
-            p => Some(p.parse().map_err(|_| "The proxy address is not valid")?),
-        };
-        Self::with(Box::new(move |request| https(proxy, request)), phone)
+        let proxy = web::proxy(proxy).map_err(|_| "The proxy address is not valid")?;
+        Self::with(Box::new(move |request| web::https(HOST, proxy, request)), phone)
     }
 
     fn with(send: Send, phone: &str) -> Res<Self> {
@@ -53,7 +36,7 @@ impl Portal {
         let mut portal = Self { send, phone, random_hash: String::new(), cookies: Vec::new() };
         let phone = portal.phone.clone();
         let reply = portal.post("/auth/send_password", &[("phone", &phone)])?;
-        portal.random_hash = json_text(&reply.body, "random_hash").ok_or_else(|| complaint(&reply.body))?;
+        portal.random_hash = json_text(&reply.text(), "random_hash").ok_or_else(|| complaint(&reply.text()))?;
         Ok(portal)
     }
 
@@ -65,7 +48,7 @@ impl Portal {
             let (phone, hash) = (self.phone.clone(), self.random_hash.clone());
             let reply = self.post("/auth/login", &[("phone", &phone), ("random_hash", &hash), ("password", code.trim())])?;
             if reply.status != 200 || !signed_in(self) {
-                return Err(complaint(&reply.body));
+                return Err(complaint(&reply.text()));
             }
         }
         let result = self.key();
@@ -77,12 +60,12 @@ impl Portal {
     }
 
     fn key(&mut self) -> Res<(i32, String)> {
-        let mut page = self.request("GET", "/apps", None)?.body;
+        let mut page = self.request("GET", "/apps", None)?.text();
         if let Some(key) = page_key(&page) {
             return Ok(key);
         }
         if !page.contains("app_create_form") {
-            page = self.request("GET", "/apps/new", None)?.body;
+            page = self.request("GET", "/apps/new", None)?.text();
         }
         let form = page.find("app_create_form").map(|at| &page[at..]).ok_or("my.telegram.org has changed. Use “Connection settings” instead.")?;
         let form = &form[..form.find("</form>").unwrap_or(form.len())];
@@ -98,9 +81,9 @@ impl Portal {
         ];
         let reply = self.post("/apps/create", &fields)?;
         // The page is the only reliable answer to whether it worked.
-        let page = self.request("GET", "/apps", None)?.body;
+        let page = self.request("GET", "/apps", None)?.text();
         page_key(&page).ok_or_else(|| {
-            if reply.status == 200 && reply.body.len() < 8 { "Telegram did not create a key. Try again later.".into() } else { complaint(&reply.body) }
+            if reply.status == 200 && reply.body.len() < 8 { "Telegram did not create a key. Try again later.".into() } else { complaint(&reply.text()) }
         })
     }
 
@@ -122,8 +105,10 @@ impl Portal {
             );
         }
         let raw = (self.send)(&format!("{head}\r\n{}", body.unwrap_or_default())).map_err(|_| "Could not reach my.telegram.org")?;
-        let (reply, cookies) = parse_reply(&raw).ok_or("my.telegram.org sent an unreadable reply")?;
-        for (name, value) in cookies {
+        let reply = web::parse_reply(&raw).ok_or("my.telegram.org sent an unreadable reply")?;
+        for cookie in reply.headers.iter().filter(|h| h.0 == "set-cookie") {
+            let Some((name, value)) = cookie.1.split(';').next().and_then(|c| c.split_once('=')) else { continue };
+            let (name, value) = (name.trim().to_string(), value.trim().to_string());
             self.cookies.retain(|c| c.0 != name);
             if !value.is_empty() && value != "deleted" {
                 self.cookies.push((name, value));
@@ -140,116 +125,6 @@ pub fn clean_phone(s: &str) -> Option<String> {
     let digits = digits.strip_prefix("00").unwrap_or(&digits);
     // A leading zero is a national number: the country code is missing.
     (ok && !digits.starts_with('0')).then(|| format!("+{digits}"))
-}
-
-// ---------------------------------------------------------------- transport
-
-fn https(proxy: Option<SocketAddr>, request: &str) -> io::Result<Vec<u8>> {
-    let tcp = match proxy {
-        Some(p) => socks5(p)?,
-        None => {
-            let mut last = io::ErrorKind::NotFound.into();
-            let mut open = None;
-            for a in (HOST, 443).to_socket_addrs()? {
-                match TcpStream::connect_timeout(&a, WAIT / 2) {
-                    Ok(s) => {
-                        open = Some(s);
-                        break;
-                    }
-                    Err(e) => last = e,
-                }
-            }
-            open.ok_or(last)?
-        }
-    };
-    tcp.set_read_timeout(Some(WAIT))?;
-    tcp.set_write_timeout(Some(WAIT))?;
-    // Windows checks the certificate and the host name.
-    let cred = SchannelCred::builder().acquire(Direction::Outbound)?;
-    let mut tls = Builder::new().domain(HOST).connect(cred, tcp).map_err(|e| match e {
-        HandshakeError::Failure(e) => e,
-        HandshakeError::Interrupted(_) => io::ErrorKind::TimedOut.into(),
-    })?;
-    tls.write_all(request.as_bytes())?;
-    tls.flush()?;
-    let mut out = Vec::new();
-    match tls.take(MAX_REPLY).read_to_end(&mut out) {
-        // Servers often hang up without a TLS goodbye; the length is checked when parsing.
-        Err(e) if out.is_empty() => Err(e),
-        _ => Ok(out),
-    }
-}
-
-/// The proxy resolves the name, so not even the DNS request leaves this PC directly.
-fn socks5(proxy: SocketAddr) -> io::Result<TcpStream> {
-    let mut s = TcpStream::connect_timeout(&proxy, WAIT / 2)?;
-    s.set_read_timeout(Some(WAIT))?;
-    s.write_all(&[5, 1, 0])?;
-    let mut hello = [0; 2];
-    s.read_exact(&mut hello)?;
-    if hello != [5, 0] {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let mut ask = vec![5, 1, 0, 3, HOST.len() as u8];
-    ask.extend(HOST.as_bytes());
-    ask.extend(443u16.to_be_bytes());
-    s.write_all(&ask)?;
-    let mut head = [0; 5];
-    s.read_exact(&mut head)?;
-    if head[1] != 0 {
-        return Err(io::ErrorKind::ConnectionRefused.into());
-    }
-    // Skip the bound address and port; the first address byte is already read.
-    let rest = match head[3] {
-        1 => 5,
-        4 => 17,
-        _ => head[4] as usize + 2,
-    };
-    s.read_exact(&mut vec![0; rest])?;
-    Ok(s)
-}
-
-fn parse_reply(raw: &[u8]) -> Option<(Reply, Vec<(String, String)>)> {
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..split]).ok()?;
-    let mut body = raw[split + 4..].to_vec();
-    let mut lines = head.split("\r\n");
-    let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
-    let mut cookies = Vec::new();
-    for (name, value) in lines.filter_map(|l| l.split_once(':')) {
-        let value = value.trim();
-        match &name.to_ascii_lowercase()[..] {
-            "set-cookie" => {
-                let (k, v) = value.split(';').next()?.split_once('=')?;
-                cookies.push((k.trim().to_string(), v.trim().to_string()));
-            }
-            "transfer-encoding" if value.eq_ignore_ascii_case("chunked") => body = dechunk(&body)?,
-            "content-length" => {
-                let n = value.parse().ok()?;
-                if body.len() < n {
-                    return None;
-                }
-                body.truncate(n);
-            }
-            _ => {}
-        }
-    }
-    Some((Reply { status, body: String::from_utf8_lossy(&body).into_owned() }, cookies))
-}
-
-fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let eol = b.windows(2).position(|w| w == b"\r\n")?;
-        let size = std::str::from_utf8(&b[..eol]).ok()?;
-        let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-        b = &b[eol + 2..];
-        if n == 0 {
-            return Some(out);
-        }
-        out.extend(b.get(..n)?);
-        b = b.get(n.checked_add(2)?..)?;
-    }
 }
 
 fn encode(s: &str) -> String {
@@ -454,10 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn replies() {
-        let (r, c) = parse_reply(b"HTTP/1.1 400 Bad\r\nTransfer-Encoding: chunked\r\nset-cookie: a=b=c; x\r\n\r\n3\r\nabc\r\n2;q\r\nde\r\n0\r\n\r\n").unwrap();
-        assert_eq!((r.status, &r.body[..], &c[0]), (400, "abcde", &("a".to_string(), "b=c".to_string())));
-        assert!(parse_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_none());
+    fn values_from_json() {
         assert_eq!(json_text(r#"{"a": "x\u00e9\"y", "b":1}"#, "a").as_deref(), Some("xé\"y"));
         assert_eq!(json_text("{\"b\":1}", "b"), None);
     }
@@ -467,8 +339,8 @@ mod tests {
     #[ignore = "needs network"]
     fn live_page() {
         let get = "GET /auth HTTP/1.1\r\nHost: my.telegram.org\r\nConnection: close\r\n\r\n";
-        let (r, _) = parse_reply(&https(None, get).unwrap()).unwrap();
+        let r = web::parse_reply(&web::https(HOST, None, get).unwrap()).unwrap();
         assert_eq!(r.status, 200);
-        assert!(r.body.contains("my_send_form") && r.body.contains("random_hash"));
+        assert!(r.text().contains("my_send_form") && r.text().contains("random_hash"));
     }
 }

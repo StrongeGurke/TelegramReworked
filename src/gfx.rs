@@ -83,6 +83,7 @@ pub enum Align {
 }
 
 pub struct Image {
+    bitmap: ID2D1Bitmap1,
     brush: ID2D1BitmapBrush1,
     pub w: f32,
     pub h: f32,
@@ -428,7 +429,16 @@ impl Gfx {
         };
         unsafe {
             let bmp = gpu.ctx.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as _), p.w * 4, &props)?;
-            Ok(Image { brush: gpu.ctx.CreateBitmapBrush(&bmp, Some(&look), None)?, w: p.w as f32, h: p.h as f32 })
+            let brush = gpu.ctx.CreateBitmapBrush(&bmp, Some(&look), None)?;
+            Ok(Image { bitmap: bmp, brush, w: p.w as f32, h: p.h as f32 })
+        }
+    }
+
+    /// Show the next picture of something that moves, in place if the size is the same.
+    pub fn refresh(&self, old: &mut Option<Image>, p: &Pixels) {
+        match old {
+            Some(i) if (i.w, i.h) == (p.w as f32, p.h as f32) => _ = unsafe { i.bitmap.CopyFromMemory(None, p.data.as_ptr() as _, p.w * 4) },
+            _ => *old = self.upload(p).ok(),
         }
     }
 

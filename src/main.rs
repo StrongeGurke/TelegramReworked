@@ -4,19 +4,33 @@
 //! one-shot timer arrives, and only then draws a frame.
 #![windows_subsystem = "windows"]
 
+mod convert;
 mod demo;
 mod edit;
 mod files;
 mod gfx;
 mod image;
+mod json;
+mod lottie;
+mod manage;
+mod media;
 mod model;
 mod motion;
 mod net;
+mod over;
+mod pages;
+mod player;
 mod pop;
 mod portal;
+mod seats;
+mod secret;
+mod store;
 mod ui;
+mod update;
 mod vault;
 mod view;
+mod web;
+mod whisper;
 mod win;
 
 use std::{
@@ -42,7 +56,7 @@ use windows::{
 
 use crate::{
     gfx::Gfx,
-    model::{Cmd, Ev},
+    model::{AccountId, Cmd, Ev, HERE},
     motion::Motion,
     ui::{Act, Ui},
     vault::{Choice, Toggle},
@@ -56,12 +70,14 @@ const WM_TRAY: u32 = WM_APP + 2;
 /// Quit, as opposed to just closing the window.
 const WM_LEAVE: u32 = WM_APP + 3;
 const DEMO_PING: usize = 2;
+/// The next picture of a GIF or sticker is due.
+const CLIPS: usize = 3;
 /// Names the window and the mutex. Development builds may run next to the installed app.
 const CLASS: PCWSTR = if cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") };
 
 struct App {
     ui: Ui,
-    events: mpsc::Receiver<Ev>,
+    events: mpsc::Receiver<(AccountId, Ev)>,
     pending: Arc<AtomicBool>,
 }
 
@@ -106,7 +122,7 @@ fn run() -> Result<()> {
         }
         let settings = if demo { Default::default() } else { vault::Vault::load() };
         // Nothing to wait for without an account.
-        if quit || (background && settings.account.is_none()) {
+        if quit || (background && !settings.in_use()) {
             return Ok(());
         }
         let settings = settings.settings;
@@ -162,11 +178,12 @@ fn run() -> Result<()> {
         let (cmd, thread) = net::spawn(out.clone());
         let mut ui = Ui::new(hwnd, Gfx::new(hwnd, false)?, cmd.clone(), out, settings.clone(), demo);
         if demo {
-            demo::start().into_iter().for_each(|e| ui.event(e));
+            demo::start().into_iter().for_each(|(to, ev)| ui.receive(to, ev));
             ui.act(Act::Chat(2));
             SetTimer(Some(hwnd), DEMO_PING, 2500, None);
         } else {
-            let _ = cmd.send(Cmd::Start(settings.clone()));
+            let _ = cmd.send((HERE, Cmd::Start(settings.clone())));
+            ui.schedule();
         }
         APP.with(|a| *a.borrow_mut() = Some(App { ui, events, pending }));
         // Applies the custom frame before the first paint.
@@ -217,10 +234,10 @@ fn run() -> Result<()> {
     }
 }
 
-fn finish(cmd: tokio::sync::mpsc::UnboundedSender<Cmd>, thread: std::thread::JoinHandle<()>) -> Result<()> {
+fn finish(cmd: net::Commands, thread: std::thread::JoinHandle<()>) -> Result<()> {
     #[cfg(debug_assertions)]
     with(|a| a.ui.g.report("window"));
-    let _ = cmd.send(Cmd::Quit);
+    let _ = cmd.send((HERE, Cmd::Quit));
     let _ = thread.join();
     APP.with(|a| a.borrow_mut().take());
     Ok(())
@@ -359,7 +376,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT => {
                 let id = with(|a| match &a.ui.hover {
                     Some(Act::Focus(_)) => IDC_IBEAM,
-                    None | Some(Act::Block | Act::Msg(_) | Act::CloseMenu) => IDC_ARROW,
+                    None | Some(Act::Block | Act::Msg(_) | Act::CloseMenu | Act::CloseSheet) => IDC_ARROW,
                     _ => IDC_HAND,
                 });
                 SetCursor(LoadCursorW(None, id.unwrap_or(IDC_ARROW)).ok());
@@ -397,14 +414,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_NET => {
                 with(|a| {
                     a.pending.store(false, Ordering::Release);
-                    while let Ok(ev) = a.events.try_recv() {
-                        a.ui.event(ev);
+                    while let Ok((account, ev)) = a.events.try_recv() {
+                        a.ui.receive(account, ev);
                     }
                 });
                 return LRESULT(0);
             }
             WM_TIMER => {
-                if wp.0 == DEMO_PING {
+                if wp.0 == CLIPS {
+                    let _ = KillTimer(Some(hwnd), CLIPS);
+                    with(|a| a.ui.dirty = true);
+                } else if wp.0 == DEMO_PING {
                     let _ = KillTimer(Some(hwnd), DEMO_PING);
                     with(|a| a.ui.event(demo::ping()));
                 } else {
@@ -471,9 +491,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONUP => _ = PostMessageW(Some(hwnd), WM_SUMMON, WPARAM(0), LPARAM(0)),
-                    WM_RBUTTONUP => match win::menu(hwnd, &[w!("Open"), w!("Quit")]) {
+                    WM_RBUTTONUP => match win::menu(hwnd, &[w!("Open"), w!("Lock"), w!("Quit")]) {
                         1 => _ = PostMessageW(Some(hwnd), WM_SUMMON, WPARAM(0), LPARAM(0)),
-                        2 => _ = PostMessageW(Some(hwnd), WM_LEAVE, WPARAM(0), LPARAM(0)),
+                        2 => _ = with(|a| a.ui.lock()),
+                        3 => _ = PostMessageW(Some(hwnd), WM_LEAVE, WPARAM(0), LPARAM(0)),
                         _ => {}
                     },
                     _ => {}

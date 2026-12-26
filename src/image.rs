@@ -1,8 +1,14 @@
-//! Photos and stickers come from strangers, so they are decoded by
-//! memory-safe Rust decoders only, then shrunk to what the screen needs.
+//! Photos and stickers come from strangers, so memory-safe Rust decoders handle what
+//! Telegram itself produces. Windows only steps in for other formats, such as PNG.
+//! Everything is shrunk to what the screen needs.
 
 use std::io::Cursor;
 
+use windows::Win32::{
+    Graphics::Imaging::*,
+    System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+    UI::Shell::SHCreateMemStream,
+};
 use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
 /// Premultiplied BGRA pixels.
@@ -15,8 +21,15 @@ pub struct Pixels {
 const MAX_SIDE: usize = 8192;
 
 pub fn decode(bytes: &[u8], max_side: u32) -> Option<Pixels> {
-    let (w, h, rgba) = if bytes.starts_with(b"RIFF") { webp(bytes)? } else { jpeg(bytes)? };
-    Some(shrink(w, h, &rgba, max_side.max(1) as usize))
+    let known = if bytes.starts_with(b"RIFF") {
+        webp(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        jpeg(bytes)
+    } else {
+        None
+    };
+    let (w, h, rgba) = known.or_else(|| other(bytes))?;
+    Some(shrink(w, h, &rgba, max_side.max(1) as usize, true))
 }
 
 fn jpeg(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
@@ -42,8 +55,33 @@ fn webp(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     (buf.len() == w * h * 4).then_some((w, h, buf))
 }
 
-/// Box filter to at most `max` pixels per side, premultiplying alpha.
-fn shrink(w: usize, h: usize, rgba: &[u8], max: usize) -> Pixels {
+fn other(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let read = || -> windows::core::Result<(usize, usize, Vec<u8>)> {
+            let bad = windows::core::Error::empty;
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let stream = SHCreateMemStream(Some(bytes)).ok_or_else(bad)?;
+            let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || w as usize > MAX_SIDE || h as usize > MAX_SIDE {
+                return Err(bad());
+            }
+            let rgba = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
+            let mut data = vec![0; w as usize * h as usize * 4];
+            rgba.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
+            Ok((w as usize, h as usize, data))
+        };
+        let result = read().ok();
+        CoUninitialize();
+        result
+    }
+}
+
+/// Box filter to at most `max` pixels per side, premultiplying alpha. `rgb`: red comes first.
+pub fn shrink(w: usize, h: usize, rgba: &[u8], max: usize, rgb: bool) -> Pixels {
+    let (r, b) = if rgb { (0, 2) } else { (2, 0) };
     let side = w.max(h);
     let (nw, nh) = if side <= max { (w, h) } else { ((w * max / side).max(1), (h * max / side).max(1)) };
     let mut data = Vec::with_capacity(nw * nh * 4);
@@ -55,9 +93,9 @@ fn shrink(w: usize, h: usize, rgba: &[u8], max: usize) -> Pixels {
             for sy in y0..y1 {
                 for p in rgba[(sy * w + x0) * 4..(sy * w + x1) * 4].as_chunks::<4>().0 {
                     let a = p[3] as u32;
-                    sum[0] += p[2] as u32 * a / 255;
+                    sum[0] += p[b] as u32 * a / 255;
                     sum[1] += p[1] as u32 * a / 255;
-                    sum[2] += p[0] as u32 * a / 255;
+                    sum[2] += p[r] as u32 * a / 255;
                     sum[3] += a;
                 }
             }
@@ -75,10 +113,18 @@ mod tests {
     #[test]
     fn shrink_keeps_aspect_and_premultiplies() {
         let px = [200, 100, 50, 255].repeat(400 * 200);
-        let p = shrink(400, 200, &px, 100);
+        let p = shrink(400, 200, &px, 100, true);
         assert_eq!((p.w, p.h, p.data.len()), (100, 50, 100 * 50 * 4));
         assert_eq!(p.data[..4], [50, 100, 200, 255]);
-        assert_eq!(shrink(1, 1, &[255, 255, 255, 0], 10).data, [0, 0, 0, 0]);
+        assert_eq!(shrink(1, 1, &[255, 255, 255, 0], 10, true).data, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn windows_reads_what_rust_does_not() {
+        // A single red pixel as PNG.
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde\0\0\0\x0cIDATx\x9cc\xf8\xcf\xc0\0\0\x03\x01\x01\0\xc9\xfe\x92\xef\0\0\0\0IEND\xaeB`\x82";
+        let p = decode(png, 64).unwrap();
+        assert_eq!((p.w, p.h, &p.data[..]), (1, 1, &[0, 0, 255, 255][..]));
     }
 
     #[test]
