@@ -10,6 +10,7 @@ use crate::{
     model::*,
     net,
     ui::*,
+    vault::built_in_key,
     win,
 };
 
@@ -347,11 +348,22 @@ impl Ui {
             }
             Screen::Api => {
                 let mut y = (h / 2.0 - 210.0).max(100.0);
-                line(self, y, "Unofficial Telegram Reworked", Font::Title, TEXT);
-                line(self, y + 30.0, "An independent client on the Telegram API,", Font::Body, DIM);
-                line(self, y + 50.0, "part of the Telegram ecosystem.", Font::Body, DIM);
-                line(self, y + 84.0, "Telegram asks every client for an API key. Yours stays on this PC,", Font::Caption, FAINT);
-                line(self, y + 102.0, "encrypted. Get one for free under “API development tools”.", Font::Caption, FAINT);
+                let built_in = built_in_key().is_some();
+                line(self, y, if built_in { "Connection settings" } else { "One-time setup" }, Font::Title, TEXT);
+                let about = if built_in {
+                    ["Everything here is optional.", "Leave it empty to log in as usual.", "", ""]
+                } else {
+                    [
+                        "Telegram wants every unofficial app to have an API key.",
+                        "After this you log in with a QR code or your number.",
+                        "Open the page below, select everything (Ctrl+A), copy it,",
+                        "and press Ctrl+V here. The key stays encrypted on this PC.",
+                    ]
+                };
+                for (i, text) in about.into_iter().enumerate() {
+                    let (font, color) = if i < 2 { (Font::Body, DIM) } else { (Font::Caption, FAINT) };
+                    line(self, y + [30.0, 50.0, 84.0, 102.0][i], text, font, color);
+                }
                 y += 140.0;
                 self.boxed_field(Field::First, rect(x, y, cw, 46.0), "API ID", false);
                 self.boxed_field(Field::Second, rect(x, y + 56.0, cw, 46.0), "API hash", self.focus != Some(Field::Second));
@@ -368,6 +380,7 @@ impl Ui {
             Screen::Qr(url) => {
                 let s = 230.0;
                 let y = (h / 2.0 - 230.0).max(90.0);
+                line(self, y - 26.0, "Unofficial app using the Telegram API", Font::Caption, FAINT);
                 line(self, y, "Log in with your phone", Font::Title, TEXT);
                 line(self, y + 30.0, "Telegram → Settings → Devices → Link Desktop Device", Font::Caption, DIM);
                 let card = rect((w - s) / 2.0, y + 74.0, s, s);
@@ -391,7 +404,7 @@ impl Ui {
                     }
                 }
                 self.pill(3, rect(x, y + 334.0, cw, 46.0), "Use phone number instead", false, Act::UsePhone);
-                self.pill(4, rect(x, y + 390.0, cw, 46.0), "Change API key or proxy", false, Act::ChangeApi);
+                self.pill(4, rect(x, y + 390.0, cw, 46.0), "Connection settings", false, Act::ChangeApi);
             }
             Screen::Phone | Screen::Code | Screen::Password(_) => {
                 let y = h / 2.0 - 130.0;

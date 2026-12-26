@@ -20,7 +20,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      # Optional: with these secrets set, people log in without entering a key.
       - run: cargo build --release --locked
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
       - name: Installer
         shell: pwsh
         run: |

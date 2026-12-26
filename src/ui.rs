@@ -16,7 +16,7 @@ use crate::{
     gfx::{self, Gfx, Image, Rect},
     model::*,
     net,
-    vault::Settings,
+    vault::{Settings, built_in_key, find_key},
     win,
 };
 
@@ -1015,6 +1015,8 @@ impl Ui {
             return;
         }
         match &self.screen {
+            // Nothing entered: use the key this build came with.
+            Screen::Api if first.is_empty() && self.edits[Field::Second as usize].text.is_empty() && built_in_key().is_some() => self.start(0, String::new()),
             Screen::Api => {
                 let hash = self.edit(Field::Second).string().trim().to_lowercase();
                 let id = first.parse::<i32>().ok().filter(|i| *i > 0);
@@ -1022,27 +1024,33 @@ impl Ui {
                 let (Some(id), true) = (id, ok) else {
                     return self.show(Toast::info('\u{e7ba}', "Check your API key", "The ID is a number, the hash has 32 characters"));
                 };
-                if !self.apply_proxy() {
-                    return;
-                }
-                (self.settings.api_id, self.settings.api_hash) = (id, hash);
-                self.go(Screen::Loading);
-                let s = self.settings.clone();
-                self.send(Cmd::Start(s));
-                return;
+                self.start(id, hash);
             }
-            _ if first.is_empty() => return,
-            Screen::Phone => self.send(Cmd::Phone(first)),
-            Screen::Code => self.send(Cmd::Code(first)),
+            _ if first.is_empty() => {}
+            Screen::Phone => self.log_in(Cmd::Phone(first)),
+            Screen::Code => self.log_in(Cmd::Code(first)),
             Screen::Password(_) => {
                 // Passwords may start or end with spaces.
                 let password = self.edit(Field::First).string();
                 self.edit(Field::First).wipe();
-                self.send(Cmd::Password(password));
+                self.log_in(Cmd::Password(password));
             }
-            _ => return,
+            _ => {}
         }
+    }
+
+    fn log_in(&mut self, cmd: Cmd) {
         self.busy = true;
+        self.send(cmd);
+    }
+
+    fn start(&mut self, id: i32, hash: String) {
+        if self.apply_proxy() {
+            (self.settings.api_id, self.settings.api_hash) = (id, hash);
+            self.go(Screen::Loading);
+            let s = self.settings.clone();
+            self.send(Cmd::Start(s));
+        }
     }
 
     // -------------------------------------------------------- input
@@ -1262,6 +1270,12 @@ impl Ui {
                 }
             }
             VK_V if ctrl => match win::paste(self.hwnd) {
+                // The whole my.telegram.org page may be pasted at once.
+                Some(win::Clip::Text(t)) if self.screen == Screen::Api && f != Field::Proxy && find_key(&t).is_some() => {
+                    let (id, hash) = find_key(&t).unwrap_or_default();
+                    self.edit(Field::First).set(&id.to_string());
+                    self.edit(Field::Second).set(&hash);
+                }
                 Some(win::Clip::Text(t)) => {
                     self.edit(f).insert(&t);
                     self.typed(f);

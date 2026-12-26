@@ -8,4 +8,9 @@ They were built by the public workflow in this repository. You can check that yo
 gh attestation verify TelegramReworked-Setup.exe --repo StrongeGurke/TelegramReworked
 ```
 
-You need your own free API key from https://my.telegram.org to log in. See the README.
+**New in 0.2.0**
+- Copy the whole my.telegram.org page and paste it once. The app finds the key itself.
+- Builds can carry their own key. Then the app starts straight with the QR code.
+- Clearer login screens and error messages.
+
+Telegram requires an API key for unofficial apps. See the README for the one-time setup.

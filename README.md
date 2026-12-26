@@ -13,13 +13,19 @@ Pure black for OLED screens, one small executable, and nothing running in the ba
 1. Download **`TelegramReworked-Setup.exe`** from the
    [latest release](../../releases/latest) and run it. No admin rights needed.
    It is not code-signed, so SmartScreen may ask: *More info → Run anyway*.
-2. Get your own free API key: sign in at [my.telegram.org](https://my.telegram.org/apps),
-   open **API development tools**, create an app, and copy the *API ID* and *API hash*.
-3. Enter both in the app, then scan the QR code with your phone
-   (*Settings → Devices → Link Desktop Device*).
+2. One time only: sign in at [my.telegram.org](https://my.telegram.org/apps), open
+   **API development tools** and create an app. Copy the whole page (`Ctrl+A`, `Ctrl+C`)
+   and press `Ctrl+V` in TelegramReworked. It finds the key by itself.
+3. Log in like in any Telegram app: scan the QR code
+   (*Settings → Devices → Link Desktop Device*) or use your phone number.
 
-Why your own key? Telegram's terms require every client to have one, and a key published
-in an open repository gets blocked for everyone.
+**Why a key?** Every Telegram app has one. The official apps have it built in. Telegram
+requires unofficial apps to use their own and blocks its public sample key for logins.
+This project does not borrow the key of an official app, because that breaks Telegram's
+terms and could put your account at risk.
+
+**"Too many tries" on my.telegram.org?** That is a temporary limit by Telegram. Stop
+trying for a while, ideally until the next day, then try once.
 
 ## Quiet by design
 
@@ -96,6 +102,11 @@ You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 cargo build --release
 target\release\TelegramReworked.exe --demo
 ```
+
+**Login without the key step.** Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` while
+building and the app starts straight with the QR code. The release workflow reads both
+from the repository secrets of the same name. Anyone can extract a built-in key from a
+published program, and Telegram ties it to the account that created it.
 
 `--demo` shows the whole interface with invented data and never touches the network.
 

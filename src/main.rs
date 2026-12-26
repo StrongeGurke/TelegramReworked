@@ -69,7 +69,8 @@ fn run() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
     unsafe {
         // One instance only: two processes sharing a session key confuse the server.
-        let _instance = CreateMutexW(None, true, if demo { w!("TelegramReworked.demo") } else { w!("TelegramReworked") })?;
+        // Demo and development builds may run next to the installed app.
+        let _instance = CreateMutexW(None, true, if demo || cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(other) = FindWindowW(w!("TelegramReworked"), None) {
                 let _ = ShowWindow(other, SW_RESTORE);

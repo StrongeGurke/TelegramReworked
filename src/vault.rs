@@ -26,6 +26,27 @@ impl Default for Settings {
     }
 }
 
+/// The app's own key, baked in at build time. People then log in without ever seeing one.
+pub fn built_in_key() -> Option<(i32, String)> {
+    let (id, hash) = (option_env!("TELEGRAM_API_ID")?, option_env!("TELEGRAM_API_HASH")?);
+    find_key(&format!("{id} {hash}"))
+}
+
+/// Find an API ID and hash in any text, such as the whole copied my.telegram.org page.
+pub fn find_key(text: &str) -> Option<(i32, String)> {
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    let hash = words.iter().position(|w| w.len() == 32 && w.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let id = words[..hash].iter().rev().find_map(|w| w.parse().ok().filter(|i| *i > 0))?;
+    Some((id, words[hash].to_lowercase()))
+}
+
+impl Settings {
+    /// The user's own key if there is one, otherwise the built-in one.
+    pub fn key(&self) -> Option<(i32, String)> {
+        if self.api_id > 0 { Some((self.api_id, self.api_hash.clone())) } else { built_in_key() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DcKey {
     pub id: i32,
@@ -179,5 +200,23 @@ mod tests {
     fn corrupt_input_is_rejected() {
         assert_eq!(Vault::parse("dc=1 2 3"), None);
         assert_eq!(Vault::parse("garbage"), None);
+    }
+
+    #[test]
+    fn key_is_found_in_a_copied_page() {
+        let hash = "0123456789ABCDEF0123456789abcdef";
+        let page = format!("App configuration\nApp api_id:\n1234567\nApp api_hash:\n{hash}\nApp title: 2 cats\nTest configuration: 192.0.2.1:443 DC 2");
+        assert_eq!(find_key(&page), Some((1234567, hash.to_lowercase())));
+        assert_eq!(find_key(&format!("42 {hash}")).unwrap().0, 42);
+        for bad in ["", "1234567", hash, &format!("0 {hash}"), &format!("99999999999 {hash}")] {
+            assert_eq!(find_key(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn own_key_wins_over_the_built_in_one() {
+        let own = Settings { api_id: 7, api_hash: "x".into(), ..Default::default() };
+        assert_eq!(own.key(), Some((7, "x".into())));
+        assert_eq!(Settings::default().key(), built_in_key());
     }
 }

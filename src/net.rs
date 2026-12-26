@@ -250,6 +250,10 @@ impl Net {
         self.client.borrow().clone().ok_or(InvocationError::Dropped("not connected"))
     }
 
+    fn key(&self) -> Res<(i32, String)> {
+        self.vault.borrow().settings.key().ok_or(InvocationError::Dropped("no API key"))
+    }
+
     fn peer(&self, id: ChatId) -> Res<PeerRef> {
         self.peers.borrow().get(&id).copied().ok_or(InvocationError::Dropped("unknown chat"))
     }
@@ -259,9 +263,7 @@ impl Net {
             return;
         }
         let settings = self.vault.borrow().settings.clone();
-        if settings.api_id == 0 || settings.api_hash.is_empty() {
-            return self.out.send(Ev::NeedApi);
-        }
+        let Some((api_id, _)) = settings.key() else { return self.out.send(Ev::NeedApi) };
         self.out.send(Ev::Link(Link::Connecting));
         let params = ConnectionParams {
             // Say as little as possible about this machine.
@@ -279,7 +281,7 @@ impl Net {
             }),
             ..Default::default()
         };
-        let pool = SenderPool::with_configuration(self.store.borrow().clone(), settings.api_id, params);
+        let pool = SenderPool::with_configuration(self.store.borrow().clone(), api_id, params);
         *self.pool.borrow_mut() = Some(pool.handle.thin.clone());
         let client = Client::new(pool.handle);
         self.track(tokio::task::spawn_local(pool.runner.run()).abort_handle());
@@ -386,7 +388,7 @@ impl Net {
                     qr.abort();
                 }
                 self.guard(async move {
-                    let hash = net.vault.borrow().settings.api_hash.clone();
+                    let (_, hash) = net.key()?;
                     let token = net.client()?.request_login_code(&phone, &hash).await?;
                     *net.login.borrow_mut() = Login::Code(token);
                     net.out.send(Ev::NeedCode);
@@ -566,10 +568,7 @@ impl Net {
     async fn qr_login(self: &Rc<Self>) -> Res {
         use tl::enums::auth::LoginToken as T;
         let c = self.client()?;
-        let (api_id, api_hash) = {
-            let v = self.vault.borrow();
-            (v.settings.api_id, v.settings.api_hash.clone())
-        };
+        let (api_id, api_hash) = self.key()?;
         let mut guard = self.updates.lock().await;
         loop {
             let export = tl::functions::auth::ExportLoginToken { api_id, api_hash: api_hash.clone(), except_ids: vec![] };
@@ -964,7 +963,8 @@ fn explain(e: &InvocationError) -> String {
     match e {
         InvocationError::Rpc(r) => match (&r.name[..], r.value) {
             ("FLOOD_WAIT" | "SLOWMODE_WAIT" | "FLOOD_PREMIUM_WAIT", Some(s)) => format!("Too fast. Telegram asks to wait {s} s."),
-            ("API_ID_INVALID" | "API_ID_PUBLISHED_FLOOD", _) => "Telegram rejected the API ID or hash".into(),
+            ("API_ID_INVALID", _) => "Telegram rejected the API ID or hash".into(),
+            ("API_ID_PUBLISHED_FLOOD", _) => "Telegram has blocked this public API ID".into(),
             ("PHONE_NUMBER_INVALID", _) => "That phone number is not valid".into(),
             ("PHONE_NUMBER_BANNED", _) => "Telegram has banned this phone number".into(),
             ("PEER_FLOOD", _) => "Telegram limited this account from messaging strangers".into(),
@@ -1306,6 +1306,25 @@ mod tests {
                 Ok(_) => assert!(store.0.lock().unwrap().0.dc_options.values().any(|d| d.auth_key.is_some())),
                 Err(e) => assert!(e.is("CONNECTION_API_ID_INVALID") || e.is("API_ID_INVALID"), "{e}"),
             }
+        });
+    }
+
+    /// Asks for a QR login token with the key in TEST_API_ID / TEST_API_HASH.
+    /// Nobody is logged in: the token expires unused.
+    #[test]
+    #[ignore = "needs network and an API key"]
+    fn live_login_token() {
+        let api_id = std::env::var("TEST_API_ID").unwrap().parse().unwrap();
+        let api_hash = std::env::var("TEST_API_HASH").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let params = ConnectionParams { transport: Box::new(|| Box::new(Obfuscated::new(Intermediate::new()))), ..Default::default() };
+            let pool = SenderPool::with_configuration(Arc::new(Store::new(None)), api_id, params);
+            let client = Client::new(pool.handle);
+            tokio::spawn(pool.runner.run());
+            let export = tl::functions::auth::ExportLoginToken { api_id, api_hash, except_ids: vec![] };
+            let result = timeout(Duration::from_secs(20), client.invoke(&export)).await.expect("timeout");
+            assert!(matches!(result, Ok(tl::enums::auth::LoginToken::Token(_))), "{:?}", result.err());
         });
     }
 }
