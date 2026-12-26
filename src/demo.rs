@@ -116,6 +116,8 @@ pub fn reply(cmd: Cmd) -> Vec<Ev> {
         Cmd::LogOut => vec![Ev::NeedApi],
         Cmd::Start(_) => vec![Ev::NeedLogin],
         Cmd::Qr => vec![Ev::Qr("tg://login?token=ZGVtby1vbmx5LW5vdC1hLXJlYWwtdG9rZW4".into())],
+        Cmd::Setup(_) => vec![Ev::NeedSetupCode],
+        Cmd::SetupCode(_) => vec![Ev::Key(1, String::new()), Ev::NeedCode],
         Cmd::Phone(_) => vec![Ev::NeedCode],
         Cmd::Code(_) => vec![Ev::NeedPassword("the usual".into())],
         Cmd::Password(_) => start(),

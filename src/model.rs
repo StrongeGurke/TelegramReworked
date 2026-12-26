@@ -133,6 +133,9 @@ pub enum Cmd {
     /// Connect using these settings (also used after settings change).
     Start(Settings),
     Configure(Settings),
+    /// Set up an API key for this phone number, then log in with it.
+    Setup(String),
+    SetupCode(String),
     Qr,
     Phone(String),
     Code(String),
@@ -195,6 +198,9 @@ pub enum Ev {
     Link(Link),
     // Login steps
     NeedApi,
+    NeedSetupCode,
+    /// The key that was just set up.
+    Key(i32, String),
     NeedLogin,
     Qr(String),
     NeedCode,

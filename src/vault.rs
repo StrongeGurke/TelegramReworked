@@ -8,21 +8,84 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::*;
 use windows::core::w;
 
+/// On/off settings. The order matches `TOGGLES`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Toggle {
+    Capture,
+    Sleep,
+    Photos,
+    Previews,
+    Avatars,
+    Popups,
+    Sound,
+    EnterSends,
+    OnTop,
+    Dense,
+    Remember,
+}
+
+/// Name in the vault and default.
+const TOGGLES: [(&str, bool); 11] = [
+    ("hide_capture", true),
+    ("sleep", true),
+    ("auto_photos", true),
+    ("previews", true),
+    ("avatars", true),
+    ("popups", true),
+    ("sound", false),
+    ("enter_sends", true),
+    ("on_top", false),
+    ("dense", false),
+    ("remember", true),
+];
+
+/// One-of-many settings. The order matches `CHOICES`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Choice {
+    Accent,
+    Text,
+    Motion,
+    Scroll,
+}
+
+/// Name in the vault, default, number of options.
+const CHOICES: [(&str, u8, u8); 4] = [("accent", 0, 6), ("text", 1, 4), ("motion", 0, 3), ("scroll", 1, 3)];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub api_id: i32,
     pub api_hash: String,
     /// `host:port` of a SOCKS5 proxy, empty for a direct connection.
     pub proxy: String,
-    pub hide_capture: bool,
-    pub sleep: bool,
-    pub auto_photos: bool,
-    pub previews: bool,
+    /// Window rectangle, and 1 when maximised.
+    pub place: Option<[i32; 5]>,
+    toggles: [bool; TOGGLES.len()],
+    choices: [u8; CHOICES.len()],
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { api_id: 0, api_hash: String::new(), proxy: String::new(), hide_capture: true, sleep: true, auto_photos: true, previews: true }
+        Self { api_id: 0, api_hash: String::new(), proxy: String::new(), place: None, toggles: TOGGLES.map(|t| t.1), choices: CHOICES.map(|c| c.1) }
+    }
+}
+
+impl Settings {
+    pub fn on(&self, t: Toggle) -> bool {
+        self.toggles[t as usize]
+    }
+
+    pub fn flip(&mut self, t: Toggle) {
+        self.toggles[t as usize] ^= true;
+    }
+
+    pub fn get(&self, c: Choice) -> u8 {
+        self.choices[c as usize]
+    }
+
+    pub fn set(&mut self, c: Choice, value: u8) {
+        if value < CHOICES[c as usize].2 {
+            self.choices[c as usize] = value;
+        }
     }
 }
 
@@ -94,10 +157,16 @@ impl Vault {
 
     fn serialize(&self) -> String {
         let s = &self.settings;
-        let mut out = format!(
-            "api_id={}\napi_hash={}\nproxy={}\nhide_capture={}\nsleep={}\nauto_photos={}\npreviews={}\n",
-            s.api_id, s.api_hash, s.proxy, s.hide_capture, s.sleep, s.auto_photos, s.previews
-        );
+        let mut out = format!("api_id={}\napi_hash={}\nproxy={}\n", s.api_id, s.api_hash, s.proxy);
+        for ((name, _), on) in TOGGLES.iter().zip(s.toggles) {
+            out += &format!("{name}={on}\n");
+        }
+        for ((name, ..), value) in CHOICES.iter().zip(s.choices) {
+            out += &format!("{name}={value}\n");
+        }
+        if let Some(p) = s.place {
+            out += &format!("place={}\n", p.map(|v| v.to_string()).join(" "));
+        }
         if let Some(a) = &self.account {
             out += &format!("account={} {} {}\n", a.home_dc, a.user.0, a.user.1);
             for k in &a.keys {
@@ -117,10 +186,10 @@ impl Vault {
                 "api_id" => s.api_id = value.parse().ok()?,
                 "api_hash" => s.api_hash = value.into(),
                 "proxy" => s.proxy = value.into(),
-                "hide_capture" => s.hide_capture = value == "true",
-                "sleep" => s.sleep = value == "true",
-                "auto_photos" => s.auto_photos = value == "true",
-                "previews" => s.previews = value == "true",
+                "place" => {
+                    let p: Vec<i32> = value.split(' ').filter_map(|v| v.parse().ok()).collect();
+                    s.place = p.try_into().ok();
+                }
                 "account" => {
                     let mut p = value.split(' ');
                     v.account = Some(Account { home_dc: p.next()?.parse().ok()?, user: (p.next()?.parse().ok()?, p.next()?.parse().ok()?), keys: Vec::new() });
@@ -137,7 +206,13 @@ impl Vault {
                     }
                     v.account.as_mut()?.keys.push(DcKey { id: id.parse().ok()?, v4: v4.parse().ok()?, v6: v6.parse().ok()?, key });
                 }
-                _ => {}
+                _ => {
+                    if let Some(i) = TOGGLES.iter().position(|t| t.0 == name) {
+                        s.toggles[i] = value == "true";
+                    } else if let Some(i) = CHOICES.iter().position(|c| c.0 == name) {
+                        s.choices[i] = value.parse().ok().filter(|v| *v < CHOICES[i].2).unwrap_or(CHOICES[i].1);
+                    }
+                }
             }
         }
         Some(v)
@@ -169,8 +244,12 @@ mod tests {
     use super::*;
 
     fn sample() -> Vault {
+        let mut settings =
+            Settings { api_id: 42, api_hash: "abc".into(), proxy: "127.0.0.1:9050".into(), place: Some([-8, 0, 900, 700, 1]), ..Default::default() };
+        settings.flip(Toggle::Sleep);
+        settings.set(Choice::Accent, 3);
         Vault {
-            settings: Settings { api_id: 42, api_hash: "abc".into(), proxy: "127.0.0.1:9050".into(), sleep: false, ..Default::default() },
+            settings,
             account: Some(Account {
                 home_dc: 4,
                 user: (123, -987654321),
@@ -218,5 +297,19 @@ mod tests {
         let own = Settings { api_id: 7, api_hash: "x".into(), ..Default::default() };
         assert_eq!(own.key(), Some((7, "x".into())));
         assert_eq!(Settings::default().key(), built_in_key());
+    }
+
+    #[test]
+    fn vault_from_0_2_still_opens() {
+        let old = "api_id=7\napi_hash=ab\nproxy=\nhide_capture=false\nsleep=true\nauto_photos=true\npreviews=false\n";
+        let s = Vault::parse(old).unwrap().settings;
+        assert_eq!((s.api_id, s.on(Toggle::Capture), s.on(Toggle::Previews), s.on(Toggle::Sleep)), (7, false, false, true));
+        assert_eq!((s.on(Toggle::Popups), s.on(Toggle::Sound), s.get(Choice::Text)), (true, false, 1));
+    }
+
+    #[test]
+    fn out_of_range_choices_fall_back() {
+        let s = Vault::parse("accent=200\nmotion=x\nplace=1 2").unwrap().settings;
+        assert_eq!((s.get(Choice::Accent), s.get(Choice::Motion), s.place), (0, 0, None));
     }
 }

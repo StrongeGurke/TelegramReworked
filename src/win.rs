@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use windows::{
     Win32::{
         Foundation::*,
+        Media::Audio::*,
         System::{
             Com::*,
             DataExchange::*,
@@ -204,6 +205,36 @@ pub fn short_date(t: i64, now: i64) -> String {
         2..7 => day_name(t, now).chars().take(3).collect(),
         _ => day_name(t, now),
     }
+}
+
+/// The Windows sound for a new chat message.
+pub fn chime() {
+    let _ = unsafe { PlaySoundW(w!("Notification.IM"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+}
+
+pub fn set_on_top(hwnd: HWND, on: bool) {
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+pub fn placement(hwnd: HWND) -> Option<[i32; 5]> {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(hwnd, &mut p).ok()? };
+    let r = p.rcNormalPosition;
+    let full = p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || p.flags.contains(WPF_RESTORETOMAXIMIZED);
+    Some([r.left, r.top, r.right, r.bottom, full as i32])
+}
+
+/// Windows moves the window back on screen if its monitor is gone.
+pub fn place(hwnd: HWND, [left, top, right, bottom, full]: [i32; 5]) {
+    let show = if full == 1 { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+    let p = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: show.0 as u32,
+        rcNormalPosition: RECT { left, top, right, bottom },
+        ..Default::default()
+    };
+    let _ = unsafe { SetWindowPlacement(hwnd, &p) };
 }
 
 pub fn animations_enabled() -> bool {

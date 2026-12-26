@@ -33,6 +33,7 @@ use tokio::{sync::mpsc, task::AbortHandle, time::timeout};
 use crate::{
     files, image,
     model::*,
+    portal::Portal,
     vault::{Account, DcKey, Vault},
 };
 
@@ -182,6 +183,9 @@ struct Net {
     updates: tokio::sync::Mutex<Option<mpsc::Receiver<UpdatesLike>>>,
     dialogs: tokio::sync::Mutex<Option<DialogIter>>,
     login: RefCell<Login>,
+    portal: RefCell<Option<Portal>>,
+    /// Phone number to continue with once the new key is connected.
+    resume: RefCell<Option<String>>,
     peers: RefCell<HashMap<ChatId, PeerRef>>,
     mute_defaults: Cell<[bool; 3]>,
     downloads: tokio::sync::Semaphore,
@@ -199,6 +203,8 @@ async fn main(out: Out, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         updates: Default::default(),
         dialogs: Default::default(),
         login: Default::default(),
+        portal: Default::default(),
+        resume: Default::default(),
         peers: Default::default(),
         mute_defaults: Default::default(),
         downloads: tokio::sync::Semaphore::new(4),
@@ -295,8 +301,15 @@ impl Net {
             // Reaching a datacenter proves the connection before asking for a login.
             net.client()?.invoke(&tl::functions::help::GetNearestDc {}).await?;
             net.out.send(Ev::Link(Link::Online));
-            net.out.send(Ev::NeedLogin);
-            Ok(())
+            let Some(phone) = net.resume.take() else {
+                net.out.send(Ev::NeedLogin);
+                return Ok(());
+            };
+            let result = net.request_code(&phone).await;
+            if result.is_err() {
+                net.out.send(Ev::NeedLogin);
+            }
+            result
         });
     }
 
@@ -387,12 +400,45 @@ impl Net {
                 if let Some(qr) = self.qr.borrow_mut().take() {
                     qr.abort();
                 }
-                self.guard(async move {
-                    let (_, hash) = net.key()?;
-                    let token = net.client()?.request_login_code(&phone, &hash).await?;
-                    *net.login.borrow_mut() = Login::Code(token);
-                    net.out.send(Ev::NeedCode);
-                    Ok(())
+                self.guard(async move { net.request_code(&phone).await });
+            }
+            Cmd::Setup(phone) => {
+                let proxy = self.vault.borrow().settings.proxy.clone();
+                tokio::task::spawn_local(async move {
+                    match tokio::task::spawn_blocking(move || Portal::start(&proxy, &phone)).await {
+                        Ok(Ok(portal)) => {
+                            *net.portal.borrow_mut() = Some(portal);
+                            net.out.send(Ev::NeedSetupCode);
+                        }
+                        Ok(Err(why)) => net.out.send(Ev::Error(why)),
+                        Err(_) => net.out.send(Ev::Error("The setup failed unexpectedly".into())),
+                    }
+                });
+            }
+            Cmd::SetupCode(code) => {
+                let Some(mut portal) = self.portal.borrow_mut().take() else { return };
+                tokio::task::spawn_local(async move {
+                    let work = move || {
+                        let key = portal.finish(&code);
+                        (portal, key)
+                    };
+                    match tokio::task::spawn_blocking(work).await {
+                        Ok((portal, Ok((id, hash)))) => {
+                            {
+                                let s = &mut net.vault.borrow_mut().settings;
+                                (s.api_id, s.api_hash) = (id, hash.clone());
+                            }
+                            net.save();
+                            net.out.send(Ev::Key(id, hash));
+                            *net.resume.borrow_mut() = Some(portal.phone);
+                            net.connect();
+                        }
+                        Ok((portal, Err(why))) => {
+                            *net.portal.borrow_mut() = Some(portal);
+                            net.out.send(Ev::Error(why));
+                        }
+                        Err(_) => net.out.send(Ev::Error("The setup failed unexpectedly".into())),
+                    }
                 });
             }
             Cmd::LogOut => {
@@ -534,21 +580,29 @@ impl Net {
 
     // ------------------------------------------------------------ login
 
+    async fn request_code(&self, phone: &str) -> Res {
+        let (_, hash) = self.key()?;
+        let token = self.client()?.request_login_code(phone, &hash).await?;
+        *self.login.borrow_mut() = Login::Code(token);
+        self.out.send(Ev::NeedCode);
+        Ok(())
+    }
+
     async fn signed_in(self: &Rc<Self>, result: Result<User, SignInError>) -> Res {
         match result {
             Ok(_) => return self.boot().await,
             Err(SignInError::PasswordRequired(token)) => self.need_password(token),
             Err(SignInError::InvalidPassword(token)) => {
-                self.out.send(Ev::Error("Wrong password".into()));
                 self.need_password(token);
+                self.out.send(Ev::Error("Wrong password".into()));
             }
             Err(SignInError::InvalidCode) => {
-                self.out.send(Ev::Error("That code is not valid".into()));
                 self.out.send(Ev::NeedCode);
+                self.out.send(Ev::Error("That code is not valid".into()));
             }
             Err(SignInError::SignUpRequired) => {
-                self.out.send(Ev::Error("No account for this number. Create one in an official app first.".into()));
                 self.out.send(Ev::NeedLogin);
+                self.out.send(Ev::Error("No account for this number. Create one in an official app first.".into()));
             }
             Err(SignInError::Other(e)) => {
                 self.out.send(Ev::NeedLogin);
@@ -962,7 +1016,7 @@ fn downloads_dir() -> Option<PathBuf> {
 fn explain(e: &InvocationError) -> String {
     match e {
         InvocationError::Rpc(r) => match (&r.name[..], r.value) {
-            ("FLOOD_WAIT" | "SLOWMODE_WAIT" | "FLOOD_PREMIUM_WAIT", Some(s)) => format!("Too fast. Telegram asks to wait {s} s."),
+            ("FLOOD_WAIT" | "SLOWMODE_WAIT" | "FLOOD_PREMIUM_WAIT", Some(s)) => format!("Too fast. Telegram asks to wait {}.", wait(s)),
             ("API_ID_INVALID", _) => "Telegram rejected the API ID or hash".into(),
             ("API_ID_PUBLISHED_FLOOD", _) => "Telegram has blocked this public API ID".into(),
             ("PHONE_NUMBER_INVALID", _) => "That phone number is not valid".into(),
@@ -977,6 +1031,14 @@ fn explain(e: &InvocationError) -> String {
         InvocationError::Io(_) => "No connection to Telegram".into(),
         InvocationError::Dropped(why) => format!("Request cancelled: {why}"),
         _ => "Telegram sent an unexpected reply".into(),
+    }
+}
+
+fn wait(secs: u32) -> String {
+    match secs {
+        0..120 => format!("{secs} seconds"),
+        120..7200 => format!("{} minutes", secs.div_ceil(60)),
+        _ => format!("{} hours", secs.div_ceil(3600)),
     }
 }
 

@@ -10,7 +10,9 @@ mod files;
 mod gfx;
 mod image;
 mod model;
+mod motion;
 mod net;
+mod portal;
 mod ui;
 mod vault;
 mod view;
@@ -41,6 +43,7 @@ use crate::{
     gfx::Gfx,
     model::{Cmd, Ev},
     ui::{Act, Ui},
+    vault::Toggle,
 };
 
 const WM_NET: u32 = WM_APP;
@@ -69,9 +72,9 @@ fn run() -> Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
     unsafe {
         // One instance only: two processes sharing a session key confuse the server.
-        // Demo and development builds may run next to the installed app.
-        let _instance = CreateMutexW(None, true, if demo || cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") })?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // The demo has no session, and development builds may run next to the installed app.
+        let _instance = CreateMutexW(None, true, if cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") })?;
+        if GetLastError() == ERROR_ALREADY_EXISTS && !demo {
             if let Ok(other) = FindWindowW(w!("TelegramReworked"), None) {
                 let _ = ShowWindow(other, SW_RESTORE);
                 let _ = SetForegroundWindow(other);
@@ -124,7 +127,7 @@ fn run() -> Result<()> {
         };
         let out = net::Out { tx, wake: Arc::new(wake) };
         let settings = if demo { Default::default() } else { vault::Vault::load().settings };
-        win::set_capture_blocked(hwnd, settings.hide_capture && !demo);
+        win::set_capture_blocked(hwnd, settings.on(Toggle::Capture) && !demo);
         let (cmd, thread) = net::spawn(out.clone());
         let mut ui = Ui::new(hwnd, Gfx::new(hwnd)?, cmd.clone(), out, settings.clone(), demo);
         if demo {
@@ -132,12 +135,16 @@ fn run() -> Result<()> {
             ui.act(Act::Chat(2));
             SetTimer(Some(hwnd), DEMO_PING, 2500, None);
         } else {
-            let _ = cmd.send(Cmd::Start(settings));
+            let _ = cmd.send(Cmd::Start(settings.clone()));
         }
         APP.with(|a| *a.borrow_mut() = Some(App { ui, events, pending }));
         // Applies the custom frame before the first paint.
-        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)?;
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+        match settings.place.filter(|_| settings.on(Toggle::Remember)) {
+            Some(p) => win::place(hwnd, p),
+            None => _ = ShowWindow(hwnd, SW_SHOWDEFAULT),
+        }
+        win::set_on_top(hwnd, settings.on(Toggle::OnTop));
 
         let mut m = MSG::default();
         loop {
@@ -161,7 +168,25 @@ fn run() -> Result<()> {
     }
 }
 
+/// Development builds report how even and how expensive the frames were.
+#[cfg(debug_assertions)]
+fn report() {
+    let times = with(|a| std::mem::take(&mut a.ui.g.times)).unwrap_or_default();
+    // Gaps above 100 ms are rests, not animation.
+    let mut gaps: Vec<f32> = times.iter().map(|t| t.0).filter(|t| *t < 100.0).collect();
+    let mut work: Vec<f32> = times.iter().map(|t| t.1).collect();
+    gaps.sort_by(f32::total_cmp);
+    work.sort_by(f32::total_cmp);
+    let at = |v: &[f32], p: f32| v.get((v.len() as f32 * p) as usize).copied().unwrap_or(0.0);
+    let line = |v: &[f32]| format!("median {:.2} p95 {:.2} p99 {:.2} max {:.2} ms", at(v, 0.5), at(v, 0.95), at(v, 0.99), at(v, 0.99999));
+    let slow: Vec<String> = times.iter().enumerate().filter(|(_, t)| t.1 > 6.0).map(|(i, t)| format!("#{i} {:.0}", t.1)).collect();
+    eprintln!("frames over 6 ms: {}", slow.join(", "));
+    eprintln!("{} frames, gap {}, drawing {}", times.len(), line(&gaps), line(&work));
+}
+
 fn finish(cmd: tokio::sync::mpsc::UnboundedSender<Cmd>, thread: std::thread::JoinHandle<()>) -> Result<()> {
+    #[cfg(debug_assertions)]
+    report();
     let _ = cmd.send(Cmd::Quit);
     let _ = thread.join();
     APP.with(|a| a.borrow_mut().take());
@@ -350,6 +375,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 return LRESULT(0);
             }
+            WM_SETTINGCHANGE => _ = with(|a| a.ui.apply_look()),
             WM_ACTIVATE => _ = with(|a| a.ui.focus_changed(wp.0 as u16 != 0)),
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => _ = with(|a| a.ui.resumed()),
             WM_SIZE => {
@@ -384,6 +410,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_CLOSE => {
+                with(|a| a.ui.closing());
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }

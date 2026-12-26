@@ -13,27 +13,31 @@ Pure black for OLED screens, one small executable, and nothing running in the ba
 1. Download **`TelegramReworked-Setup.exe`** from the
    [latest release](../../releases/latest) and run it. No admin rights needed.
    It is not code-signed, so SmartScreen may ask: *More info → Run anyway*.
-2. One time only: sign in at [my.telegram.org](https://my.telegram.org/apps), open
-   **API development tools** and create an app. Copy the whole page (`Ctrl+A`, `Ctrl+C`)
-   and press `Ctrl+V` in TelegramReworked. It finds the key by itself.
-3. Log in like in any Telegram app: scan the QR code
-   (*Settings → Devices → Link Desktop Device*) or use your phone number.
+2. Type your phone number. **The first time you get two codes**: one sets the app up,
+   one logs you in. After that, logging in takes one code or a QR scan
+   (*Settings → Devices → Link Desktop Device*), like in any Telegram app.
 
-**Why a key?** Every Telegram app has one. The official apps have it built in. Telegram
-requires unofficial apps to use their own and blocks its public sample key for logins.
+**Why two codes?** Every Telegram app needs an API key. The official apps have theirs built
+in, and Telegram requires unofficial apps to use their own. With the first code the app
+signs in to [my.telegram.org](https://my.telegram.org), Telegram's own site, looks up the
+key of *your* account or creates one, and signs out again. Nobody else is involved and the
+key stays encrypted on your PC. By creating it you accept Telegram's
+[API terms](https://core.telegram.org/api/terms).
+
 This project does not borrow the key of an official app, because that breaks Telegram's
-terms and could put your account at risk.
+terms and could put your account at risk. If you already have a key, enter it under
+**Connection settings** on the login screen. You can set a proxy there too.
 
-**"Too many tries" on my.telegram.org?** That is a temporary limit by Telegram. Stop
-trying for a while, ideally until the next day, then try once.
+**"Too many tries"?** That is a temporary limit by Telegram, and no app can lift it. Stop
+trying, ideally until the next day, then try once.
 
 ## Quiet by design
 
-Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.1.0:
+Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.3.0:
 
 | | CPU | Memory (private) | Connections |
 | --- | --- | --- | --- |
-| Window open, idle | 0.05 to 0.2 % of one core, **0 frames drawn** | ~75 MB, mostly the graphics driver | 1 |
+| Window open, idle | **0 frames drawn**, below 0.5 % of one core | ~95 MB, mostly the graphics driver | 1 |
 | Minimised | **0.00 %** | ~11 MB | **0** |
 
 What is left while idle comes from the graphics driver and from Windows messages sent to
@@ -43,6 +47,17 @@ every window, not from this app doing work.
 - Closing the window ends the program.
 - Minimised means disconnected, so **you get no notifications while minimised**.
   You can turn this off in the settings.
+
+## Smooth when it moves
+
+Movement uses springs solved for the exact time of each frame, so it looks the same at 60
+and 240 Hz, and can change direction midway. New messages push the chat up, chats glide to
+their new place, menus grow out of the pointer. Once everything has arrived, drawing stops
+completely.
+
+Measured on a 165 Hz monitor: 95 % of frames arrived exactly on time, with 2 to 5 ms of
+work each. The rest are mostly things shown for the very first time. You can reduce animations to fades or turn them off, and the app follows the
+Windows setting *Animation effects*.
 
 ## Private by design
 
@@ -64,7 +79,17 @@ every window, not from this app doing work.
   contacts. It changes your account, so it applies to all your devices. Telegram also
   stops showing you other people's last seen.
 
+## Settings
+
 ![Settings](docs/settings.png)
+
+| Page | What you can change |
+| --- | --- |
+| Look | Accent colour, message text size, animations, compact chat list, window position, always on top |
+| Chats | `Enter` sends or starts a new line, message popups, text in popups, sound, scroll speed |
+| Privacy | Screen capture, loading photos and profile photos, account lock down, logged-in devices |
+| Network | Sleep when minimised, SOCKS5 proxy |
+| Account | Log out and wipe |
 
 ### What it cannot do for you
 
@@ -89,6 +114,8 @@ advertiser unless you click.
 | --- | --- |
 | `Enter` / `Shift+Enter` | Send / new line |
 | `↑` in an empty field | Edit your last message |
+| `Ctrl+Enter` | Always send |
+| `Ctrl+,` | Settings |
 | `Ctrl+F` | Search (`Enter` also searches Telegram) |
 | `Alt+↑` / `Alt+↓` | Previous / next chat |
 | `Esc` | Cancel, close, go back |
@@ -103,7 +130,7 @@ cargo build --release
 target\release\TelegramReworked.exe --demo
 ```
 
-**Login without the key step.** Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` while
+**Login with a built-in key.** Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` while
 building and the app starts straight with the QR code. The release workflow reads both
 from the repository secrets of the same name. Anyone can extract a built-in key from a
 published program, and Telegram ties it to the account that created it.
@@ -116,6 +143,8 @@ published program, and Telegram ties it to the account that created it.
 | `ui.rs`, `view.rs`, `edit.rs` | State and input, drawing, text fields |
 | `gfx.rs`, `image.rs` | Direct2D, safe picture decoding |
 | `net.rs` | Everything that talks to Telegram, on [grammers](https://codeberg.org/Lonami/grammers) |
+| `portal.rs` | One-time key setup at my.telegram.org |
+| `motion.rs` | Springs |
 | `vault.rs`, `files.rs`, `win.rs` | Encrypted storage, file safety, Windows helpers |
 
 [Notes on Telegram Desktop](docs/ANALYSIS.md) explain the design choices.

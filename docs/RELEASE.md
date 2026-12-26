@@ -8,9 +8,13 @@ They were built by the public workflow in this repository. You can check that yo
 gh attestation verify TelegramReworked-Setup.exe --repo StrongeGurke/TelegramReworked
 ```
 
-**New in 0.2.0**
-- Copy the whole my.telegram.org page and paste it once. The app finds the key itself.
-- Builds can carry their own key. Then the app starts straight with the QR code.
-- Clearer login screens and error messages.
+**New in 0.3.0**
+- **Log in with just your phone number.** The app sets up its own API key in your Telegram
+  account, so there is nothing to copy from a website. The first login takes two codes.
+- **Smooth animations** for scrolling, messages, chats, menus and pages, at your monitor's
+  full frame rate. Nothing is drawn once they end.
+- **New settings:** accent colours, text size, animation level, compact list, sound, scroll
+  speed, `Ctrl+Enter` to send, always on top, and the window reopens where you left it.
+- The window no longer takes the focus when another program starts it in the background.
 
-Telegram requires an API key for unofficial apps. See the README for the one-time setup.
+If Telegram says "too many tries", wait until the next day. No app can lift that limit.

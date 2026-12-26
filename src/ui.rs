@@ -15,8 +15,9 @@ use crate::{
     edit::Edit,
     gfx::{self, Gfx, Image, Rect},
     model::*,
+    motion::{Motion, Spring},
     net,
-    vault::{Settings, built_in_key, find_key},
+    vault::{Choice, Settings, Toggle, built_in_key, find_key},
     win,
 };
 
@@ -34,21 +35,16 @@ pub const FIELDS: usize = 5;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Screen {
+    /// Own API key and proxy.
     Api,
+    /// Code for setting up the API key.
+    SetupCode,
     Loading,
     Qr(String),
     Phone,
     Code,
     Password(String),
     Main,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Toggle {
-    Capture,
-    Sleep,
-    Photos,
-    Previews,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -89,7 +85,9 @@ pub enum Act {
     CloseIsland,
     ShowFile(PathBuf),
     SendFile(PathBuf),
+    Tab(usize),
     Toggle(Toggle),
+    Pick(Choice, u8),
     ApplyProxy,
     AskLockDown,
     LockDown,
@@ -100,8 +98,25 @@ pub enum Act {
     UseQr,
     UsePhone,
     ChangeApi,
+    LeaveApi,
     Submit,
 }
+
+/// A highlight colour with its matching bubble and small-print shades.
+pub struct Accent {
+    pub link: u32,
+    pub bubble: u32,
+    pub note: u32,
+}
+
+pub const ACCENTS: [Accent; 6] = [
+    Accent { link: 0xff6cb8ff, bubble: 0xff16324f, note: 0xff8fb0cf },
+    Accent { link: 0xffb9a0ff, bubble: 0xff2f2350, note: 0xffaa9fd0 },
+    Accent { link: 0xff6fdfa4, bubble: 0xff133a2a, note: 0xff8dbfa6 },
+    Accent { link: 0xffffb469, bubble: 0xff452a10, note: 0xffcfab85 },
+    Accent { link: 0xffff93bd, bubble: 0xff471c31, note: 0xffd09bb2 },
+    Accent { link: 0xffe4e4e8, bubble: 0xff29292c, note: 0xffa6a6ab },
+];
 
 /// One message in the open chat plus its cached layout.
 pub struct Row {
@@ -110,11 +125,17 @@ pub struct Row {
     pub failed: bool,
     pub revealed: bool,
     pub born: Instant,
+    /// Just arrived: the list still has to make room for it.
+    pub fresh: bool,
 }
 
 impl Row {
     pub fn new(msg: Msg) -> Self {
-        Self { msg, lay: None, failed: false, revealed: false, born: Instant::now() - Duration::from_secs(9) }
+        Self { msg, lay: None, failed: false, revealed: false, born: Instant::now() - Duration::from_secs(9), fresh: false }
+    }
+
+    fn arriving(msg: Msg) -> Self {
+        Self { born: Instant::now(), fresh: true, ..Self::new(msg) }
     }
 }
 
@@ -137,8 +158,10 @@ pub struct Open {
     pub more: bool,
     pub loading: bool,
     /// Distance from the newest message, so new history never shifts the view.
-    pub scroll: f32,
+    pub scroll: Spring,
     pub target: f32,
+    /// Fades the history in once it is there.
+    pub shown: Spring,
     pub reply: Option<i32>,
     pub editing: Option<i32>,
     pub typing: Option<Instant>,
@@ -165,32 +188,11 @@ pub enum Picture {
     Ready { image: Image, bytes: usize, used: u32 },
 }
 
+#[derive(Clone, Copy)]
 pub struct Menu {
     pub id: i32,
     pub x: f32,
     pub y: f32,
-}
-
-/// Slightly under-damped spring: fast, with a hint of overshoot.
-#[derive(Clone, Copy, Default)]
-pub struct Spring {
-    pub at: f32,
-    v: f32,
-}
-
-impl Spring {
-    pub fn step(&mut self, to: f32, dt: f32) -> bool {
-        // Sub-steps keep the integration stable on slow frames.
-        for _ in 0..4 {
-            let dt = dt / 4.0;
-            self.v += ((to - self.at) * 420.0 - self.v * 33.0) * dt;
-            self.at += self.v * dt;
-        }
-        if (to - self.at).abs() < 0.1 && self.v.abs() < 1.0 {
-            *self = Self { at: to, v: 0.0 };
-        }
-        self.at != to
-    }
 }
 
 pub struct Ui {
@@ -202,6 +204,10 @@ pub struct Ui {
     pub settings: Settings,
     pub screen: Screen,
     pub busy: bool,
+    /// What went wrong on a login screen, shown right there.
+    pub problem: String,
+    /// The key was set up a moment ago, so the next code is the second one.
+    pub second_code: bool,
     pub link: Link,
     pub me: String,
     pub chats: Vec<Chat>,
@@ -210,6 +216,7 @@ pub struct Ui {
     pub found: Option<Vec<Chat>>,
     pub open: Option<Open>,
     pub show_settings: bool,
+    pub tab: usize,
     pub devices: Option<Vec<Device>>,
     pub drafts: HashMap<ChatId, String>,
     pub edits: [Edit; FIELDS],
@@ -218,19 +225,21 @@ pub struct Ui {
     pub menu: Option<Menu>,
     /// Photo shown full-window.
     pub viewer: Option<i32>,
+    /// What to keep drawing while the menu and the photo fade out.
+    pub closing: (Option<Menu>, Option<i32>),
     pub pictures: HashMap<u64, Picture>,
     pub frame: u32,
     // Input
     pub hits: Vec<(Rect, Act)>,
     pub mouse: (f32, f32),
     pub hover: Option<Act>,
-    pressed: Option<Act>,
+    pub pressed: Option<Act>,
     dragging: Option<Field>,
     /// Caret position for the IME window.
     pub caret: (f32, f32),
     pub focused: bool,
-    pub list_scroll: (f32, f32),
-    pub pane_scroll: (f32, f32),
+    pub list_scroll: (Spring, f32),
+    pub pane_scroll: (Spring, f32),
     pub pane_max: f32,
     last_typing: Option<Instant>,
     presence: Option<bool>,
@@ -238,11 +247,17 @@ pub struct Ui {
     // Animation
     pub dirty: bool,
     pub animating: bool,
-    pub motion: bool,
+    pub motion: Motion,
+    /// Off while something fades out: it can no longer be clicked.
+    pub live: bool,
     pub visible: bool,
     pub last_frame: Instant,
     pub dt: f32,
-    pub eased: HashMap<(u8, i64), f32>,
+    pub eased: HashMap<(u8, i64), Spring>,
+    /// Where each chat sits in the list, so reordering glides.
+    pub places: HashMap<ChatId, Spring>,
+    /// What each area shows and how far it has faded in.
+    pub views: [(i64, Spring); 3],
     pub island: [Spring; 2],
     pub island_text: f32,
 }
@@ -258,6 +273,8 @@ impl Ui {
             settings,
             screen: Screen::Loading,
             busy: false,
+            problem: String::new(),
+            second_code: false,
             link: Link::Offline,
             me: String::new(),
             chats: Vec::new(),
@@ -266,6 +283,7 @@ impl Ui {
             found: None,
             open: None,
             show_settings: false,
+            tab: 0,
             devices: None,
             drafts: HashMap::new(),
             edits: Default::default(),
@@ -273,6 +291,7 @@ impl Ui {
             toast: None,
             menu: None,
             viewer: None,
+            closing: (None, None),
             pictures: HashMap::new(),
             frame: 0,
             hits: Vec::new(),
@@ -282,25 +301,63 @@ impl Ui {
             dragging: None,
             caret: (0.0, 0.0),
             focused: true,
-            list_scroll: (0.0, 0.0),
-            pane_scroll: (0.0, 0.0),
+            list_scroll: Default::default(),
+            pane_scroll: Default::default(),
             pane_max: 0.0,
             last_typing: None,
             presence: None,
             next_tmp: -1,
             dirty: true,
             animating: false,
-            motion: win::animations_enabled(),
+            motion: Motion::Full,
+            live: true,
             visible: true,
             last_frame: Instant::now(),
             dt: 0.0,
             eased: HashMap::new(),
-            island: [Spring { at: 120.0, v: 0.0 }, Spring { at: 30.0, v: 0.0 }],
+            places: HashMap::new(),
+            views: Default::default(),
+            island: [Spring::rest(120.0), Spring::rest(30.0)],
             island_text: 1.0,
         };
         ui.edits[Field::Composer as usize].multiline = true;
         ui.edits[Field::Proxy as usize].set(&ui.settings.proxy.clone());
+        ui.apply_look();
         ui
+    }
+
+    /// Bring colours, text size and motion in line with the settings.
+    pub fn apply_look(&mut self) {
+        let size = [13.0, 14.0, 16.0, 18.5][self.settings.get(Choice::Text) as usize];
+        self.g.set_look(self.accent().link, size);
+        self.motion = match self.settings.get(Choice::Motion) {
+            _ if !win::animations_enabled() => Motion::Off,
+            0 => Motion::Full,
+            1 => Motion::Calm,
+            _ => Motion::Off,
+        };
+        if let Some(o) = &mut self.open {
+            o.rows.iter_mut().for_each(|r| r.lay = None);
+        }
+        self.dirty = true;
+    }
+
+    pub fn accent(&self) -> &'static Accent {
+        &ACCENTS[self.settings.get(Choice::Accent) as usize % ACCENTS.len()]
+    }
+
+    /// The window is about to go away.
+    pub fn closing(&mut self) {
+        let place = win::placement(self.hwnd).filter(|_| self.settings.on(Toggle::Remember));
+        if !self.demo && place != self.settings.place {
+            self.settings.place = place;
+            self.save_settings();
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let s = self.settings.clone();
+        self.send(Cmd::Configure(s));
     }
 
     pub fn send(&mut self, cmd: Cmd) {
@@ -340,7 +397,14 @@ impl Ui {
                     self.presence = None;
                 }
             }
+            // No key yet: the login sets one up on the way.
+            Ev::NeedApi if self.settings.key().is_none() => self.go(Screen::Phone),
             Ev::NeedApi => self.go(Screen::Api),
+            Ev::NeedSetupCode => self.go(Screen::SetupCode),
+            Ev::Key(id, hash) => {
+                (self.settings.api_id, self.settings.api_hash) = (id, hash);
+                self.second_code = true;
+            }
             Ev::NeedLogin => {
                 self.reset_account();
                 self.go(Screen::Qr(String::new()));
@@ -355,6 +419,7 @@ impl Ui {
             Ev::NeedPassword(hint) => self.go(Screen::Password(hint)),
             Ev::Ready { name } => {
                 self.me = name;
+                self.second_code = false;
                 if self.screen != Screen::Main {
                     self.go(Screen::Main);
                 }
@@ -494,7 +559,11 @@ impl Ui {
             Ev::Info(text) => self.show(Toast::info('\u{e946}', "", &text)),
             Ev::Error(text) => {
                 self.busy = false;
-                self.show(Toast::info('\u{e7ba}', "Something went wrong", &text));
+                if matches!(self.screen, Screen::Main | Screen::Loading | Screen::Qr(_)) {
+                    self.show(Toast::info('\u{e7ba}', "Something went wrong", &text));
+                } else {
+                    self.problem = text;
+                }
             }
             Ev::Picked(path) => self.send_file(path),
         }
@@ -507,7 +576,7 @@ impl Ui {
 
     fn incoming(&mut self, fresh: Chat, msg: Msg) {
         let id = fresh.id;
-        let seen = self.focused && self.visible && !self.show_settings && self.open.as_ref().is_some_and(|o| o.id == id && o.scroll < 60.0);
+        let seen = self.focused && self.visible && !self.show_settings && self.open.as_ref().is_some_and(|o| o.id == id && o.target < 60.0);
         match self.chats.iter_mut().find(|c| c.id == id) {
             Some(c) => {
                 (c.date, c.preview) = (fresh.date, fresh.preview);
@@ -524,23 +593,18 @@ impl Ui {
         if let Some(o) = self.open.as_mut().filter(|o| o.id == id) {
             o.typing = None;
             if !o.rows.iter().any(|r| r.msg.id == msg.id) {
-                let mut row = Row::new(msg.clone());
-                row.born = Instant::now();
-                // Reading older messages: keep the view where it is.
-                if o.scroll > 60.0 {
-                    let h = 60.0;
-                    o.scroll += h;
-                    o.target += h;
-                }
-                o.rows.push(row);
+                o.rows.push(Row::arriving(msg.clone()));
             }
         }
         // A pending question keeps the island; the unread badge is enough.
         let asking = self.toast.as_ref().is_some_and(|t| t.chat.is_none() && t.button.is_some());
         if seen {
             self.mark_read();
-        } else if let Some(chat) = chat.filter(|c| !asking && !c.muted && !c.archived && !msg.out && !msg.service) {
-            let body = if self.settings.previews { chat.preview.clone() } else { "Tap to read".into() };
+        } else if let Some(chat) = chat.filter(|c| self.settings.on(Toggle::Popups) && !asking && !c.muted && !c.archived && !msg.out && !msg.service) {
+            if self.settings.on(Toggle::Sound) {
+                win::chime();
+            }
+            let body = if self.settings.on(Toggle::Previews) { chat.preview.clone() } else { "Tap to read".into() };
             self.show(Toast {
                 over: "New message".into(),
                 title: chat.name.clone(),
@@ -560,7 +624,7 @@ impl Ui {
         if !self.focused || !self.visible || self.show_settings {
             return;
         }
-        let Some(o) = self.open.as_ref().filter(|o| o.scroll < 60.0 && !o.rows.is_empty()) else { return };
+        let Some(o) = self.open.as_ref().filter(|o| o.target < 60.0 && !o.rows.is_empty()) else { return };
         let id = o.id;
         if let Some(c) = self.chats.iter_mut().find(|c| c.id == id && c.unread > 0) {
             c.unread = 0;
@@ -577,10 +641,13 @@ impl Ui {
         self.drafts.clear();
         self.pictures.clear();
         self.menu = None;
+        self.closing = (None, None);
+        self.places.clear();
     }
 
     fn go(&mut self, screen: Screen) {
         self.busy = false;
+        self.problem.clear();
         self.edit(Field::First).wipe();
         self.edit(Field::Second).wipe();
         self.focus = match screen {
@@ -699,9 +766,13 @@ impl Ui {
                     self.open = None;
                 }
             }
+            Act::Tab(i) => {
+                self.tab = i;
+                self.pane_scroll = Default::default();
+            }
             Act::Settings => {
                 self.show_settings = !self.show_settings;
-                self.pane_scroll = (0.0, 0.0);
+                self.pane_scroll = Default::default();
                 self.devices = None;
                 let proxy = self.settings.proxy.clone();
                 self.edit(Field::Proxy).set(&proxy);
@@ -826,17 +897,21 @@ impl Ui {
                 self.send_file(path);
             }
             Act::Toggle(t) => {
-                let s = &mut self.settings;
-                let value = match t {
-                    Toggle::Capture => &mut s.hide_capture,
-                    Toggle::Sleep => &mut s.sleep,
-                    Toggle::Photos => &mut s.auto_photos,
-                    Toggle::Previews => &mut s.previews,
-                };
-                *value = !*value;
-                win::set_capture_blocked(self.hwnd, s.hide_capture && !self.demo);
-                let s = s.clone();
-                self.send(Cmd::Configure(s));
+                self.settings.flip(t);
+                let on = self.settings.on(t);
+                match t {
+                    Toggle::Capture => win::set_capture_blocked(self.hwnd, on && !self.demo),
+                    Toggle::OnTop => win::set_on_top(self.hwnd, on),
+                    Toggle::Sound if on => win::chime(),
+                    Toggle::Remember if !on => self.settings.place = None,
+                    _ => {}
+                }
+                self.save_settings();
+            }
+            Act::Pick(c, value) => {
+                self.settings.set(c, value);
+                self.apply_look();
+                self.save_settings();
             }
             Act::ApplyProxy => _ = self.apply_proxy(),
             Act::AskLockDown => {
@@ -872,6 +947,10 @@ impl Ui {
             }
             Act::UsePhone => self.go(Screen::Phone),
             Act::ChangeApi => self.go(Screen::Api),
+            Act::LeaveApi => match self.settings.key() {
+                Some(_) => self.start(self.settings.api_id, self.settings.api_hash.clone()),
+                None => self.go(Screen::Phone),
+            },
             Act::Submit => self.submit_login(),
         }
     }
@@ -914,8 +993,9 @@ impl Ui {
             rows: Vec::new(),
             more: false,
             loading: true,
-            scroll: 0.0,
+            scroll: Spring::default(),
             target: 0.0,
+            shown: Spring::default(),
             reply: None,
             editing: None,
             typing: None,
@@ -967,8 +1047,7 @@ impl Ui {
         let reply = o.reply.take();
         let tmp = self.next_tmp;
         self.next_tmp -= 1;
-        let mut row = Row::new(Msg { id: tmp, out: true, text: text.clone(), date: net::now(), reply_to: reply, ..Default::default() });
-        row.born = Instant::now();
+        let row = Row::arriving(Msg { id: tmp, out: true, text: text.clone(), date: net::now(), reply_to: reply, ..Default::default() });
         o.rows.push(row);
         o.target = 0.0;
         self.send(Cmd::Send { chat, tmp, text, reply });
@@ -1001,8 +1080,7 @@ impl Ui {
         if proxy != self.settings.proxy {
             self.settings.proxy = proxy;
             if self.screen == Screen::Main {
-                let s = self.settings.clone();
-                self.send(Cmd::Configure(s));
+                self.save_settings();
                 self.show(Toast::info('\u{e73e}', "", "Proxy saved. Reconnecting."));
             }
         }
@@ -1015,8 +1093,16 @@ impl Ui {
             return;
         }
         match &self.screen {
-            // Nothing entered: use the key this build came with.
-            Screen::Api if first.is_empty() && self.edits[Field::Second as usize].text.is_empty() && built_in_key().is_some() => self.start(0, String::new()),
+            // Nothing entered: use the built-in key, or let the login set one up.
+            Screen::Api if first.is_empty() && self.edits[Field::Second as usize].text.is_empty() => {
+                if built_in_key().is_some() {
+                    self.start(0, String::new());
+                } else if self.apply_proxy() {
+                    (self.settings.api_id, self.settings.api_hash) = (0, String::new());
+                    self.save_settings();
+                    self.go(Screen::Phone);
+                }
+            }
             Screen::Api => {
                 let hash = self.edit(Field::Second).string().trim().to_lowercase();
                 let id = first.parse::<i32>().ok().filter(|i| *i > 0);
@@ -1027,6 +1113,8 @@ impl Ui {
                 self.start(id, hash);
             }
             _ if first.is_empty() => {}
+            Screen::Phone if self.settings.key().is_none() => self.log_in(Cmd::Setup(first)),
+            Screen::SetupCode => self.log_in(Cmd::SetupCode(first)),
             Screen::Phone => self.log_in(Cmd::Phone(first)),
             Screen::Code => self.log_in(Cmd::Code(first)),
             Screen::Password(_) => {
@@ -1041,6 +1129,7 @@ impl Ui {
 
     fn log_in(&mut self, cmd: Cmd) {
         self.busy = true;
+        self.problem.clear();
         self.send(cmd);
     }
 
@@ -1121,7 +1210,7 @@ impl Ui {
     }
 
     pub fn wheel(&mut self, x: f32, delta: f32) {
-        let step = delta * 110.0;
+        let step = delta * [65.0, 110.0, 190.0][self.settings.get(Choice::Scroll) as usize];
         let side = self.sidebar();
         if self.screen != Screen::Main || self.viewer.is_some() {
         } else if x < side {
@@ -1159,7 +1248,7 @@ impl Ui {
         }
         self.visible = on;
         // Stay connected while a login code or password is being looked up.
-        let sleep = self.settings.sleep && matches!(self.screen, Screen::Main | Screen::Qr(_));
+        let sleep = self.settings.on(Toggle::Sleep) && matches!(self.screen, Screen::Main | Screen::Qr(_));
         if on {
             self.dirty = true;
             self.last_frame = Instant::now();
@@ -1198,7 +1287,7 @@ impl Ui {
         match f {
             Field::Search => {
                 self.found = None;
-                self.list_scroll = (0.0, 0.0);
+                self.list_scroll = Default::default();
             }
             Field::Composer => {
                 let due = self.last_typing.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
@@ -1208,7 +1297,7 @@ impl Ui {
                     self.send(Cmd::Typing(chat));
                 }
             }
-            _ => {}
+            _ => self.problem.clear(),
         }
     }
 
@@ -1222,6 +1311,7 @@ impl Ui {
                     self.focus = Some(Field::Search);
                     return self.edit(Field::Search).select_all();
                 }
+                VK_OEM_COMMA if ctrl => return self.act(Act::Settings),
                 VK_UP | VK_DOWN if down(VK_MENU) => return self.step_chat(vk == VK_DOWN),
                 _ => {}
             }
@@ -1235,7 +1325,8 @@ impl Ui {
         let Some(f) = self.focus else { return };
         match vk {
             VK_RETURN => match f {
-                Field::Composer if shift => {
+                // Ctrl+Enter always sends; plain Enter does what the user chose.
+                Field::Composer if !ctrl && (shift || !self.settings.on(Toggle::EnterSends)) => {
                     self.edit(f).insert("\n");
                 }
                 Field::Composer => self.submit_message(),

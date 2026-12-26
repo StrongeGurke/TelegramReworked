@@ -5,7 +5,7 @@ use std::{cell::RefCell, collections::HashMap, mem::ManuallyDrop};
 
 use windows::{
     Win32::{
-        Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT},
+        Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, RECT},
         Graphics::{
             Direct2D::{Common::*, *},
             Direct3D::*,
@@ -13,6 +13,7 @@ use windows::{
             DirectWrite::*,
             Dxgi::{Common::*, *},
         },
+        System::Threading::WaitForSingleObject,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
     },
     core::{HSTRING, Interface, Result, w},
@@ -23,7 +24,6 @@ use crate::{image::Pixels, model::Style};
 
 /// 0xAARRGGBB
 pub type Color = u32;
-pub const LINK: Color = 0xff6cb8ff;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -67,9 +67,12 @@ pub enum Font {
     IconSmall,
     IconBig,
     Emoji,
+    /// Message text, in the size the user picked.
+    Msg,
 }
 
-const FONTS: usize = 10;
+const FONTS: usize = 11;
+const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Align {
@@ -91,8 +94,16 @@ struct Gpu {
     d3d: ID3D11Device,
     ctx: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
+    /// Signalled when the screen is ready for the next frame.
+    ready: HANDLE,
     brush: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.ready) };
+    }
 }
 
 pub struct Gfx {
@@ -109,6 +120,14 @@ pub struct Gfx {
     pub h: f32,
     /// Multiplied into every colour; used for fades.
     pub alpha: f32,
+    /// Accent colour for links and highlights.
+    pub link: Color,
+    msg_size: f32,
+    /// Development builds record (time since the last frame, time spent drawing) in ms.
+    #[cfg(debug_assertions)]
+    pub times: Vec<(f32, f32)>,
+    #[cfg(debug_assertions)]
+    started: std::time::Instant,
 }
 
 impl Gpu {
@@ -124,7 +143,6 @@ impl Gpu {
             }
             let device = device.ok_or_else(windows::core::Error::empty)?;
             let dxgi: IDXGIDevice3 = device.cast()?;
-            dxgi.SetMaximumFrameLatency(1)?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -133,16 +151,20 @@ impl Gpu {
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: FLAGS.0 as u32,
                 ..Default::default()
             };
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+            let paced: IDXGISwapChain2 = swap.cast()?;
+            paced.SetMaximumFrameLatency(1)?;
+            let ready = paced.GetFrameLatencyWaitableObject();
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)?;
             let ctx = D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            let link = ctx.CreateSolidColorBrush(&color(LINK), None)?;
-            Ok(Self { d3d: device, ctx, swap, brush, link })
+            let link = ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
+            Ok(Self { d3d: device, ctx, swap, ready, brush, link })
         }
     }
 }
@@ -151,7 +173,24 @@ impl Gfx {
     pub fn new(hwnd: HWND) -> Result<Self> {
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let formats = formats(&dw)?;
-        let mut g = Self { hwnd, gpu: None, dw, formats, labels: Default::default(), frame: 0, scale: 1.0, w: 0.0, h: 0.0, alpha: 1.0 };
+        let mut g = Self {
+            #[cfg(debug_assertions)]
+            times: Vec::new(),
+            #[cfg(debug_assertions)]
+            started: std::time::Instant::now(),
+            hwnd,
+            gpu: None,
+            dw,
+            formats,
+            labels: Default::default(),
+            frame: 0,
+            scale: 1.0,
+            w: 0.0,
+            h: 0.0,
+            alpha: 1.0,
+            link: 0,
+            msg_size: 14.0,
+        };
         g.resize()?;
         Ok(g)
     }
@@ -173,7 +212,7 @@ impl Gfx {
                 none => none.insert(Gpu::new(self.hwnd)?),
             };
             gpu.ctx.SetTarget(None);
-            gpu.swap.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            gpu.swap.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, FLAGS)?;
             let surface: IDXGISurface = gpu.swap.GetBuffer(0)?;
             let dpi = self.scale * 96.0;
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -194,6 +233,13 @@ impl Gfx {
         self.frame += 1;
         self.alpha = 1.0;
         unsafe {
+            // Starting right after the last vsync keeps input lag and frame times even.
+            WaitForSingleObject(self.gpu().ready, 100);
+            #[cfg(debug_assertions)]
+            {
+                self.times.push((self.started.elapsed().as_secs_f32() * 1000.0, 0.0));
+                self.started = std::time::Instant::now();
+            }
             self.gpu().ctx.BeginDraw();
             self.gpu().ctx.Clear(Some(&color(0xff000000)));
         }
@@ -203,6 +249,10 @@ impl Gfx {
     pub fn end(&mut self) -> Result<bool> {
         unsafe {
             self.gpu().ctx.EndDraw(None, None)?;
+            #[cfg(debug_assertions)]
+            if let Some(t) = self.times.last_mut() {
+                t.1 = self.started.elapsed().as_secs_f32() * 1000.0;
+            }
             let hr = self.gpu().swap.Present(1, DXGI_PRESENT(0));
             hr.ok()?;
             let mut labels = self.labels.borrow_mut();
@@ -226,6 +276,69 @@ impl Gfx {
             d3d.ClearState();
             d3d.Flush();
         }
+    }
+
+    /// Scale around a point and shift everything drawn until `unpose`.
+    pub fn pose(&self, scale: f32, (cx, cy): (f32, f32), (dx, dy): (f32, f32)) -> Matrix3x2 {
+        let mut old = Matrix3x2::default();
+        unsafe { self.gpu().ctx.GetTransform(&mut old) };
+        let (x, y) = (cx - cx * scale + dx, cy - cy * scale + dy);
+        let m = Matrix3x2 { m11: old.m11 * scale, m22: old.m22 * scale, m31: x * old.m11 + old.m31, m32: y * old.m22 + old.m32, ..old };
+        unsafe { self.gpu().ctx.SetTransform(&m) };
+        old
+    }
+
+    /// Everything drawn until `unfade` is blended in as one picture. Changing the colours'
+    /// own opacity instead would make DirectWrite render every emoji again for each step.
+    pub fn fade(&self, opacity: f32) -> bool {
+        let needed = opacity < 0.999;
+        if needed {
+            let all = D2D_RECT_F { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX };
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: all,
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2::identity(),
+                opacity: opacity.max(0.0),
+                ..Default::default()
+            };
+            unsafe { self.gpu().ctx.PushLayer(&layer, None) }
+        }
+        needed
+    }
+
+    pub fn unfade(&self, faded: bool) {
+        if faded {
+            unsafe { self.gpu().ctx.PopLayer() }
+        }
+    }
+
+    /// Draw a spot at its natural size inside a scaled area, which keeps emoji cached.
+    pub fn unscaled(&self, (cx, cy): (f32, f32)) -> Matrix3x2 {
+        let mut old = Matrix3x2::default();
+        unsafe { self.gpu().ctx.GetTransform(&mut old) };
+        let (x, y) = (cx * old.m11 + old.m31, cy * old.m22 + old.m32);
+        let m = Matrix3x2 { m11: 1.0, m22: 1.0, m31: self.snap(x - cx), m32: self.snap(y - cy), ..old };
+        unsafe { self.gpu().ctx.SetTransform(&m) };
+        old
+    }
+
+    pub fn unpose(&self, old: Matrix3x2) {
+        unsafe { self.gpu().ctx.SetTransform(&old) }
+    }
+
+    /// Nearest whole device pixel, so moving text and shapes stay in step.
+    pub fn snap(&self, v: f32) -> f32 {
+        (v * self.scale).round() / self.scale
+    }
+
+    /// Accent colour and message text size.
+    pub fn set_look(&mut self, link: Color, size: f32) {
+        self.link = link;
+        self.msg_size = size;
+        if let Ok(f) = format(&self.dw, "Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL, size) {
+            self.formats[Font::Msg as usize] = f;
+        }
+        self.labels.borrow_mut().clear();
     }
 
     fn paint(&self, c: Color) -> &ID2D1SolidColorBrush {
@@ -299,7 +412,7 @@ impl Gfx {
                 Style::Italic => l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, r),
                 Style::Underline => l.SetUnderline(true, r),
                 Style::Strike => l.SetStrikethrough(true, r),
-                Style::Code => l.SetFontFamilyName(w!("Cascadia Mono"), r).and_then(|_| l.SetFontSize(13.0, r)),
+                Style::Code => l.SetFontFamilyName(w!("Cascadia Mono"), r).and_then(|_| l.SetFontSize(self.msg_size - 1.0, r)),
                 Style::Link(_) => l.SetDrawingEffect(&self.gpu().link, r),
                 Style::Spoiler => Ok(()),
             }
@@ -307,6 +420,9 @@ impl Gfx {
     }
 
     pub fn text(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color) {
+        let mut link = color(self.link);
+        link.a *= self.alpha;
+        unsafe { self.gpu().link.SetColor(&link) }
         unsafe { self.gpu().ctx.DrawTextLayout(Vector2 { x, y }, l, self.paint(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
 
@@ -407,9 +523,11 @@ fn formats(dw: &IDWriteFactory) -> Result<Vec<IDWriteTextFormat>> {
         (icons, n, 10.0),
         (icons, n, 22.0),
         ("Segoe UI Emoji", n, 56.0),
+        (ui, n, 14.0),
     ];
-    let make = |(name, weight, size): (&str, _, _)| unsafe {
-        dw.CreateTextFormat(&HSTRING::from(name), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
-    };
-    list.into_iter().map(make).collect()
+    list.into_iter().map(|(name, weight, size)| format(dw, name, weight, size)).collect()
+}
+
+fn format(dw: &IDWriteFactory, name: &str, weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe { dw.CreateTextFormat(&HSTRING::from(name), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")) }
 }
