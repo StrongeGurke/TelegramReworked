@@ -393,6 +393,8 @@ impl Ui {
                     o.rows = fresh;
                 } else {
                     fresh.retain(|r| r.msg.id < before);
+                    // Grouping depends on the neighbour above, so measure again.
+                    o.rows.iter_mut().for_each(|r| r.lay = None);
                     o.rows.splice(0..0, fresh);
                 }
                 self.mark_read();
@@ -405,6 +407,10 @@ impl Ui {
                 }
             }
             Ev::Sent { chat, tmp, msg } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    (c.date, c.preview) = (msg.date, net::preview(&msg, c.kind));
+                    self.sort_chats();
+                }
                 let Some(o) = self.open.as_mut().filter(|o| o.id == chat) else { return };
                 let known = o.rows.iter().any(|r| r.msg.id == msg.id);
                 match o.rows.iter().position(|r| r.msg.id == tmp && tmp < 0) {
@@ -428,6 +434,7 @@ impl Ui {
                 // Ids without a chat are global to private chats and small groups only.
                 if chat.map_or(o.id > -1_000_000_000_000, |c| c == o.id) {
                     o.rows.retain(|r| !ids.contains(&r.msg.id));
+                    o.rows.iter_mut().for_each(|r| r.lay = None);
                 }
             }
             Ev::Reactions { chat, id, text } => {

@@ -884,18 +884,21 @@ impl Net {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         self.out.send(Ev::Info(format!("Sending {name}")));
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let small = tokio::fs::metadata(&path).await?.len() < 10 << 20;
-        let clean = if small && matches!(&ext[..], "jpg" | "jpeg" | "png") { files::strip_metadata(&tokio::fs::read(&path).await?) } else { None };
-        let msg = match clean {
-            Some(bytes) => {
-                // Camera file names carry dates and counters, so they are dropped too.
-                let up = c.upload_stream(&mut &bytes[..], bytes.len(), format!("photo.{ext}")).await?;
-                InputMessage::new().photo(up)
-            }
-            None => {
-                let up: Uploaded = c.upload_file(&path).await?;
-                InputMessage::new().document(up)
-            }
+        let msg = if matches!(&ext[..], "jpg" | "jpeg" | "png") {
+            // Never send a photo that may still carry location data.
+            let small = tokio::fs::metadata(&path).await?.len() < 200 << 20;
+            let clean = if small { files::strip_metadata(&tokio::fs::read(&path).await?) } else { None };
+            let Some(bytes) = clean else {
+                self.out.send(Ev::Error("Photo not sent: its hidden data could not be removed".into()));
+                return Ok(());
+            };
+            // Camera file names carry dates and counters, so they are dropped too.
+            let up = c.upload_stream(&mut &bytes[..], bytes.len(), format!("photo.{ext}")).await?;
+            // Telegram accepts photos up to 10 MB; larger ones go as a file.
+            if bytes.len() < 10 << 20 { InputMessage::new().photo(up) } else { InputMessage::new().document(up) }
+        } else {
+            let up: Uploaded = c.upload_file(&path).await?;
+            InputMessage::new().document(up)
         };
         let sent = c.send_message(peer, msg).await?;
         self.out.send(Ev::Sent { chat, tmp: 0, msg: message(&sent) });

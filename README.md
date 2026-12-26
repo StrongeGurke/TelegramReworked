@@ -44,7 +44,8 @@ Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.1.0:
   window. This is a setting.
 - **SOCKS5 proxy**, for example Tor. If the proxy is down, the app stays offline and
   does not fall back to a direct connection.
-- **Location and camera data are removed** from JPEG and PNG photos before sending.
+- **Location and camera data are removed** from JPEG and PNG photos before sending. If that
+  fails, the photo is not sent. Videos and other files are sent unchanged.
 - **No link previews** are requested for messages you send.
 - **Copied messages stay out** of clipboard history and cloud clipboard.
 - **Downloads are marked** as coming from the internet and are never opened for you.
