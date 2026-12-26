@@ -171,6 +171,21 @@ enum Login {
     Password(PasswordToken),
 }
 
+#[derive(Clone, Copy, Default)]
+struct Note {
+    /// `None` follows the setting for all chats of its kind.
+    until: Option<i32>,
+    pinned: bool,
+    archived: bool,
+}
+
+impl Note {
+    fn of(d: &tl::types::Dialog) -> Self {
+        let tl::enums::PeerNotifySettings::Settings(n) = &d.notify_settings;
+        Self { until: n.mute_until, pinned: d.pinned, archived: d.folder_id == Some(1) }
+    }
+}
+
 struct Net {
     out: Out,
     vault: RefCell<Vault>,
@@ -187,6 +202,8 @@ struct Net {
     /// Phone number to continue with once the new key is connected.
     resume: RefCell<Option<String>>,
     peers: RefCell<HashMap<ChatId, PeerRef>>,
+    /// What the server says about muting, pinning and archiving each chat.
+    notes: RefCell<HashMap<ChatId, Note>>,
     mute_defaults: Cell<[bool; 3]>,
     downloads: tokio::sync::Semaphore,
 }
@@ -206,6 +223,7 @@ async fn main(out: Out, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         portal: Default::default(),
         resume: Default::default(),
         peers: Default::default(),
+        notes: Default::default(),
         mute_defaults: Default::default(),
         downloads: tokio::sync::Semaphore::new(4),
     });
@@ -383,6 +401,7 @@ impl Net {
     fn forget(&self) {
         self.vault.borrow_mut().account = None;
         self.peers.borrow_mut().clear();
+        self.notes.borrow_mut().clear();
         *self.store.borrow_mut() = Arc::new(Store::new(None));
         self.save();
     }
@@ -679,17 +698,11 @@ impl Net {
             let client = c.clone();
             self.guard(async move { net.listen(client, rx).await });
         }
-        let me = loop {
-            match c.get_me().await {
-                Ok(me) => break me,
-                Err(e @ InvocationError::Rpc(_)) => return Err(e),
-                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
-            }
-        };
+        let me = stubborn(async || c.get_me().await).await?;
         self.out.send(Ev::Link(Link::Online));
         self.out.send(Ev::Ready { name: me.full_name() });
         self.load_mute_defaults(&c).await;
-        self.load_chats(true).await
+        stubborn(async || self.load_chats(true).await).await
     }
 
     async fn load_mute_defaults(&self, c: &Client) {
@@ -718,16 +731,13 @@ impl Net {
                 break;
             };
             let tl::enums::Dialog::Dialog(raw) = &d.raw else { continue };
+            self.notes.borrow_mut().insert(d.peer.id().bot_api_dialog_id_unchecked(), Note::of(raw));
             let mut chat = self.chat(&d.peer, d.peer_ref()).await;
-            let tl::enums::PeerNotifySettings::Settings(n) = &raw.notify_settings;
-            chat.muted = self.muted(chat.kind, n.mute_until);
             chat.unread = raw.unread_count.max(raw.unread_mark as i32);
             chat.read_out = raw.read_outbox_max_id;
-            chat.pinned = raw.pinned;
-            chat.archived = raw.folder_id == Some(1);
             if let Some(m) = &d.last_message {
                 let m = message(m);
-                chat.date = m.date;
+                (chat.date, chat.last) = (m.date, m.id);
                 chat.preview = preview(&m, chat.kind);
             }
             list.push(chat);
@@ -795,6 +805,7 @@ impl Net {
             }
             Peer::Community(_) => can_send = false,
         }
+        let note = self.notes.borrow().get(&id).copied().unwrap_or_default();
         Chat {
             id,
             kind,
@@ -803,14 +814,29 @@ impl Net {
             preview: String::new(),
             date: 0,
             unread: 0,
-            pinned: false,
-            archived: false,
-            muted: self.muted(kind, None),
+            pinned: note.pinned,
+            archived: note.archived,
+            muted: self.muted(kind, note.until),
             can_send,
             status,
             read_out: 0,
+            last: 0,
             photo: if kind == Kind::Saved { None } else { p.photo(false).await.ok().flatten() },
         }
+    }
+
+    /// The first message in a chat further down the list: ask whether it is muted before it pops up.
+    async fn look_up(&self, id: ChatId, peer: PeerRef) -> Option<tl::types::Dialog> {
+        if self.notes.borrow().contains_key(&id) {
+            return None;
+        }
+        let peer = tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: peer.into() });
+        let ask = tl::functions::messages::GetPeerDialogs { peers: vec![peer] };
+        let c = self.client().ok()?;
+        let tl::enums::messages::PeerDialogs::Dialogs(d) = timeout(Duration::from_secs(5), c.invoke(&ask)).await.ok()?.ok()?;
+        let tl::enums::Dialog::Dialog(d) = d.dialogs.into_iter().next()? else { return None };
+        self.notes.borrow_mut().insert(id, Note::of(&d));
+        Some(d)
     }
 
     async fn listen(self: Rc<Self>, c: Client, rx: mpsc::Receiver<UpdatesLike>) -> Res {
@@ -834,7 +860,8 @@ impl Net {
                         }
                     }
                     self.out.send(Ev::Link(Link::Online));
-                    self.load_chats(true).await?;
+                    // Listening goes on even if the connection is already gone again.
+                    let _ = self.load_chats(true).await;
                 }
             }
         }
@@ -849,12 +876,19 @@ impl Net {
                 let msg = message(&m);
                 let id = m.peer_id().bot_api_dialog_id_unchecked();
                 let chat = match (m.peer(), m.peer_ref().await) {
-                    (Some(p), Ok(Some(r))) => self.chat(p, r).await,
+                    (Some(p), Ok(Some(r))) => {
+                        let dialog = self.look_up(id, r).await;
+                        let mut chat = self.chat(p, r).await;
+                        if let Some(d) = dialog {
+                            (chat.unread, chat.read_out) = (d.unread_count, d.read_outbox_max_id);
+                        }
+                        chat
+                    }
                     // The server referenced a chat we know nothing about yet.
                     _ if !self.peers.borrow().contains_key(&id) => return,
                     _ => return self.out.send(Ev::Info(format!("New message in {}", m.peer().and_then(|p| p.name()).unwrap_or("a chat")))),
                 };
-                Ev::New { chat: Chat { date: msg.date, preview: preview(&msg, chat.kind), ..chat }, msg }
+                Ev::New { chat: Chat { date: msg.date, last: msg.id, preview: preview(&msg, chat.kind), ..chat }, msg }
             }
             Update::MessageEdited(m) => Ev::Edited { chat: m.peer_id().bot_api_dialog_id_unchecked(), msg: message(&m) },
             Update::MessageDeleted(d) => Ev::Deleted { chat: d.channel_id().map(channel), ids: d.into_messages() },
@@ -867,6 +901,36 @@ impl Net {
                 U::ReadHistoryOutbox(r) => Ev::ReadOut { chat: id_of(&r.peer), max: r.max_id },
                 U::ReadChannelOutbox(r) => Ev::ReadOut { chat: channel(r.channel_id), max: r.max_id },
                 U::UserStatus(s) => Ev::Status { chat: s.user_id, text: last_seen(&s.status) },
+                U::NotifySettings(n) => {
+                    let tl::enums::PeerNotifySettings::Settings(s) = &n.notify_settings;
+                    let tl::enums::NotifyPeer::Peer(p) = &n.peer else {
+                        // The setting for all chats of a kind changed, on another device.
+                        if let Ok(c) = self.client() {
+                            self.load_mute_defaults(&c).await;
+                        }
+                        return;
+                    };
+                    let chat = id_of(&p.peer);
+                    if let Some(note) = self.notes.borrow_mut().get_mut(&chat) {
+                        note.until = s.mute_until;
+                    }
+                    let kind = match &p.peer {
+                        tl::enums::Peer::User(_) => Kind::User,
+                        tl::enums::Peer::Chat(_) => Kind::Group,
+                        // Large groups count as channels here; the next message in one corrects it.
+                        tl::enums::Peer::Channel(_) => Kind::Channel,
+                    };
+                    Ev::Muted { chat, on: self.muted(kind, s.mute_until) }
+                }
+                U::FolderPeers(f) => {
+                    let mut notes = self.notes.borrow_mut();
+                    for tl::enums::FolderPeer::Peer(p) in &f.folder_peers {
+                        if let Some(note) = notes.get_mut(&id_of(&p.peer)) {
+                            note.archived = p.folder_id == 1;
+                        }
+                    }
+                    return;
+                }
                 U::MessageReactions(r) => Ev::Reactions { chat: id_of(&r.peer), id: r.msg_id, text: reactions(&r.reactions) },
                 _ => return,
             },
@@ -998,6 +1062,18 @@ impl Net {
 
 // ---------------------------------------------------------------- conversions
 
+/// Keep asking while the network is down, less and less often. A refusal is final.
+async fn stubborn<T>(ask: impl AsyncFn() -> Res<T>) -> Res<T> {
+    let mut wait = 5;
+    loop {
+        match ask().await {
+            Err(e) if !matches!(e, InvocationError::Rpc(_)) => tokio::time::sleep(Duration::from_secs(wait)).await,
+            result => return result,
+        }
+        wait = (wait * 2).min(60);
+    }
+}
+
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -1115,6 +1191,7 @@ fn message(m: &Message) -> Msg {
     let mut out = Msg {
         id: m.id(),
         out: m.outgoing(),
+        silent: m.silent(),
         sender: m.sender().and_then(|p| p.name()).unwrap_or_default().to_string(),
         sender_id: m.sender_id().and_then(|p| p.bot_api_dialog_id()).unwrap_or(0),
         text: m.text().to_string(),

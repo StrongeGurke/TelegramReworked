@@ -1,4 +1,4 @@
-; Per-user installer: no admin rights, no services, no autostart, no updater.
+; Per-user installer: no admin rights, no services, no updater. Autostart only if turned on in the app.
 #ifndef Version
   #define Version "0.0.0"
 #endif
@@ -39,6 +39,25 @@ Name: "{userprograms}\Unofficial Telegram Reworked"; Filename: "{app}\TelegramRe
 [Run]
 Filename: "{app}\TelegramReworked.exe"; Description: "Start now"; Flags: nowait postinstall skipifsilent
 
+[Registry]
+; Written by the app when "Start with Windows" is on. Only removed here, never created.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TelegramReworked"; ValueType: none; Flags: uninsdeletevalue dontcreatekey
+
+[UninstallRun]
+; It may be running without a window.
+Filename: "{app}\TelegramReworked.exe"; Parameters: "--quit"; RunOnceId: "Quit"; Flags: skipifdoesntexist
+
 [UninstallDelete]
 ; The encrypted session. Uninstalling leaves nothing behind.
 Type: filesandordirs; Name: "{userappdata}\TelegramReworked"
+
+[Code]
+// Closing the window only hides it, so ask the running app to quit before replacing it.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if CheckForMutexes('TelegramReworked') and FileExists(ExpandConstant('{app}\TelegramReworked.exe')) then
+    Exec(ExpandConstant('{app}\TelegramReworked.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;

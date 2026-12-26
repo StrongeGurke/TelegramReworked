@@ -5,17 +5,20 @@ use std::path::{Path, PathBuf};
 use windows::{
     Win32::{
         Foundation::*,
+        Graphics::Gdi::*,
         Media::Audio::*,
         System::{
             Com::*,
             DataExchange::*,
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Memory::*,
             Ole::{CF_HDROP, CF_UNICODETEXT},
+            Registry::*,
             Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         },
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, HSTRING, w},
+    core::{BOOL, HSTRING, PCSTR, PCWSTR, w},
 };
 
 pub enum Clip {
@@ -226,15 +229,109 @@ pub fn placement(hwnd: HWND) -> Option<[i32; 5]> {
 }
 
 /// Windows moves the window back on screen if its monitor is gone.
-pub fn place(hwnd: HWND, [left, top, right, bottom, full]: [i32; 5]) {
-    let show = if full == 1 { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+pub fn place(hwnd: HWND, [left, top, right, bottom, full]: [i32; 5], show: SHOW_WINDOW_CMD) {
     let p = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags: if full == 1 { WPF_RESTORETOMAXIMIZED } else { Default::default() },
         showCmd: show.0 as u32,
         rcNormalPosition: RECT { left, top, right, bottom },
         ..Default::default()
     };
     let _ = unsafe { SetWindowPlacement(hwnd, &p) };
+}
+
+/// Work area and scale of the monitor somebody is working on.
+pub fn desk() -> (RECT, f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut dpi, mut same) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+        (info.rcWork, dpi as f32 / 96.0)
+    }
+}
+
+/// A game, film or presentation fills the screen, or nobody is there.
+pub fn do_not_disturb() -> bool {
+    let state = unsafe { SHQueryUserNotificationState() };
+    matches!(state, Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_NOT_PRESENT))
+}
+
+// ---------------------------------------------------------------- icon near the clock
+
+pub fn icon() -> HICON {
+    unsafe {
+        let own = GetModuleHandleW(None).and_then(|m| LoadIconW(Some(m.into()), PCWSTR(1 as _)));
+        own.or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default()
+    }
+}
+
+/// Show the icon with this hint, or take it away.
+pub fn tray(hwnd: HWND, message: u32, hint: Option<&str>) {
+    let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    unsafe {
+        let Some(hint) = hint else {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            return;
+        };
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = message;
+        data.hIcon = icon();
+        // The last character stays zero.
+        for (to, from) in data.szTip[..127].iter_mut().zip(hint.encode_utf16()) {
+            *to = from;
+        }
+        if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        }
+    }
+}
+
+/// Menu of the icon. Returns the number of the picked entry, counted from 1.
+pub fn menu(hwnd: HWND, entries: &[PCWSTR]) -> usize {
+    unsafe {
+        dark_menus();
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for (i, text) in entries.iter().enumerate() {
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, *text);
+        }
+        let _ = SetMenuDefaultItem(menu, 1, 0);
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        // Without this the menu would not close on a click elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        picked.0 as usize
+    }
+}
+
+/// Windows has no documented way to ask for dark menus. Without these two they are just light.
+fn dark_menus() {
+    unsafe {
+        let Ok(theme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let find = |ordinal: usize| GetProcAddress(theme, PCSTR(ordinal as _));
+        if let (Some(mode), Some(flush)) = (find(135), find(136)) {
+            const FORCE_DARK: i32 = 2;
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(mode)(FORCE_DARK);
+            flush();
+        }
+    }
+}
+
+/// Start with Windows, without a window.
+pub fn set_autostart(on: bool) {
+    const KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const NAME: PCWSTR = w!("TelegramReworked");
+    unsafe {
+        let Some(exe) = std::env::current_exe().ok().filter(|_| on) else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, NAME);
+            return;
+        };
+        let line: Vec<u16> = format!("\"{}\" --background\0", exe.display()).encode_utf16().collect();
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ.0, Some(line.as_ptr() as _), line.len() as u32 * 2);
+    }
 }
 
 pub fn animations_enabled() -> bool {

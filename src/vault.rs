@@ -12,7 +12,6 @@ use windows::core::w;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Toggle {
     Capture,
-    Sleep,
     Photos,
     Previews,
     Avatars,
@@ -22,12 +21,18 @@ pub enum Toggle {
     OnTop,
     Dense,
     Remember,
+    /// Popups at the top of the desktop while another window is in front.
+    Desktop,
+    /// No popups over full-screen apps.
+    Quiet,
+    Autostart,
+    /// Whether the user knows that closing the window does not quit.
+    Told,
 }
 
 /// Name in the vault and default.
-const TOGGLES: [(&str, bool); 11] = [
+const TOGGLES: [(&str, bool); 14] = [
     ("hide_capture", true),
-    ("sleep", true),
     ("auto_photos", true),
     ("previews", true),
     ("avatars", true),
@@ -37,6 +42,10 @@ const TOGGLES: [(&str, bool); 11] = [
     ("on_top", false),
     ("dense", false),
     ("remember", true),
+    ("desktop", true),
+    ("quiet", true),
+    ("autostart", false),
+    ("told", false),
 ];
 
 /// One-of-many settings. The order matches `CHOICES`.
@@ -46,10 +55,17 @@ pub enum Choice {
     Text,
     Motion,
     Scroll,
+    /// When to stay connected: also when closed, also when minimised, only while open.
+    Idle,
+    /// Whose messages pop up: all, all but channels, people only.
+    Who,
+    Spot,
+    Stay,
 }
 
 /// Name in the vault, default, number of options.
-const CHOICES: [(&str, u8, u8); 4] = [("accent", 0, 6), ("text", 1, 4), ("motion", 0, 3), ("scroll", 1, 3)];
+const CHOICES: [(&str, u8, u8); 8] =
+    [("accent", 0, 6), ("text", 1, 4), ("motion", 0, 3), ("scroll", 1, 3), ("idle", 0, 3), ("who", 0, 3), ("spot", 1, 3), ("stay", 1, 4)];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -59,13 +75,15 @@ pub struct Settings {
     pub proxy: String,
     /// Window rectangle, and 1 when maximised.
     pub place: Option<[i32; 5]>,
+    /// Telegram refuses new API keys until about this time.
+    pub paused: i64,
     toggles: [bool; TOGGLES.len()],
     choices: [u8; CHOICES.len()],
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { api_id: 0, api_hash: String::new(), proxy: String::new(), place: None, toggles: TOGGLES.map(|t| t.1), choices: CHOICES.map(|c| c.1) }
+        Self { api_id: 0, api_hash: String::new(), proxy: String::new(), place: None, paused: 0, toggles: TOGGLES.map(|t| t.1), choices: CHOICES.map(|c| c.1) }
     }
 }
 
@@ -164,6 +182,9 @@ impl Vault {
         for ((name, ..), value) in CHOICES.iter().zip(s.choices) {
             out += &format!("{name}={value}\n");
         }
+        if s.paused > 0 {
+            out += &format!("paused={}\n", s.paused);
+        }
         if let Some(p) = s.place {
             out += &format!("place={}\n", p.map(|v| v.to_string()).join(" "));
         }
@@ -186,6 +207,7 @@ impl Vault {
                 "api_id" => s.api_id = value.parse().ok()?,
                 "api_hash" => s.api_hash = value.into(),
                 "proxy" => s.proxy = value.into(),
+                "paused" => s.paused = value.parse().unwrap_or(0),
                 "place" => {
                     let p: Vec<i32> = value.split(' ').filter_map(|v| v.parse().ok()).collect();
                     s.place = p.try_into().ok();
@@ -244,10 +266,17 @@ mod tests {
     use super::*;
 
     fn sample() -> Vault {
-        let mut settings =
-            Settings { api_id: 42, api_hash: "abc".into(), proxy: "127.0.0.1:9050".into(), place: Some([-8, 0, 900, 700, 1]), ..Default::default() };
-        settings.flip(Toggle::Sleep);
+        let mut settings = Settings {
+            api_id: 42,
+            api_hash: "abc".into(),
+            proxy: "127.0.0.1:9050".into(),
+            place: Some([-8, 0, 900, 700, 1]),
+            paused: 99,
+            ..Default::default()
+        };
+        settings.flip(Toggle::Told);
         settings.set(Choice::Accent, 3);
+        settings.set(Choice::Stay, 3);
         Vault {
             settings,
             account: Some(Account {
@@ -300,10 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn vault_from_0_2_still_opens() {
+    fn older_vaults_still_open() {
         let old = "api_id=7\napi_hash=ab\nproxy=\nhide_capture=false\nsleep=true\nauto_photos=true\npreviews=false\n";
         let s = Vault::parse(old).unwrap().settings;
-        assert_eq!((s.api_id, s.on(Toggle::Capture), s.on(Toggle::Previews), s.on(Toggle::Sleep)), (7, false, false, true));
+        assert_eq!((s.api_id, s.on(Toggle::Capture), s.on(Toggle::Previews), s.on(Toggle::Photos)), (7, false, false, true));
+        // "sleep" is gone: messages now arrive in the background unless that is turned off.
+        assert_eq!((s.get(Choice::Idle), s.on(Toggle::Desktop), s.on(Toggle::Autostart)), (0, true, false));
         assert_eq!((s.on(Toggle::Popups), s.on(Toggle::Sound), s.get(Choice::Text)), (true, false, 1));
     }
 

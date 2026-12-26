@@ -1,6 +1,8 @@
 //! Springs. Solved exactly, so they look the same at 60 and 240 Hz, keep their
 //! speed when the target moves, and come to a full stop: a resting UI draws nothing.
 
+use std::f32::consts::TAU;
+
 /// How much moves on screen.
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub enum Motion {
@@ -8,6 +10,17 @@ pub enum Motion {
     /// Fades only: nothing slides, grows or bounces.
     Calm,
     Off,
+}
+
+/// Speeds, as one full swing per so many seconds.
+pub const QUICK: f32 = TAU / 0.22;
+pub const SCROLL: f32 = TAU / 0.3;
+pub const SMOOTH: f32 = TAU / 0.38;
+const LIVELY: f32 = TAU / 0.46;
+
+/// Fast off the mark, then a long soft landing. For things that appear.
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -34,8 +47,8 @@ impl Spring {
 
     /// Under-damped: arrives with a hint of overshoot.
     pub fn bounce(&mut self, to: f32, dt: f32, eps: f32) -> bool {
-        const SPEED: f32 = 21.0;
-        const DAMPING: f32 = 0.78;
+        const SPEED: f32 = LIVELY;
+        const DAMPING: f32 = 0.76;
         let x = self.at - to;
         let swing = SPEED * (1.0f32 - DAMPING * DAMPING).sqrt();
         let c = (self.v + DAMPING * SPEED * x) / swing;

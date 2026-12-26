@@ -9,23 +9,25 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER;
 use crate::{
     gfx::{self, Align, Color, Font, Rect, metrics, rect},
     model::*,
-    motion::{Motion, Spring},
+    motion::{Motion, QUICK, SCROLL, SMOOTH, Spring, ease_out},
     net,
     ui::*,
     vault::{Choice, Toggle, built_in_key},
     win,
 };
 
-const TEXT: Color = 0xfff5f5f7;
-const DIM: Color = 0xff8e8e93;
-const FAINT: Color = 0xff5c5c61;
-const LINE: Color = 0xff1b1b1d;
-const CARD: Color = 0xff111113;
+const TEXT: Color = 0xffffffff;
+const DIM: Color = 0xffa1a1a8;
+const FAINT: Color = 0xff6c6c74;
+const LINE: Color = 0x17ffffff;
+const CARD: Color = 0xff0c0c0d;
+/// Around everything that floats.
+const EDGE: Color = 0x29ffffff;
 type Undo = (bool, windows_numerics::Matrix3x2);
 const RAISED: Color = 0xff1c1c1f;
 const WHITE: Color = 0xffffffff;
 const BLACK: Color = 0xff000000;
-const GREEN: Color = 0xff30d158;
+const GREEN: Color = 0xff32d74b;
 const AMBER: Color = 0xffffb340;
 const RED: Color = 0xffff453a;
 
@@ -44,8 +46,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 impl Ui {
-    /// Draw one frame. `Ok(false)` when the window is fully covered.
-    pub fn draw(&mut self) -> windows::core::Result<bool> {
+    pub fn start_frame(&mut self) {
         self.g.begin();
         let now = Instant::now();
         // After an idle period the first step must be small, not a jump.
@@ -54,6 +55,11 @@ impl Ui {
         self.frame += 1;
         (self.animating, self.dirty, self.live) = (false, false, true);
         self.hits.clear();
+    }
+
+    /// Draw one frame. `Ok(false)` when the window is fully covered.
+    pub fn draw(&mut self) -> windows::core::Result<bool> {
+        self.start_frame();
         let (w, h) = (self.g.w, self.g.h);
 
         let place = match &self.screen {
@@ -112,7 +118,7 @@ impl Ui {
     }
 
     /// Move a named value between 0 and 1; keeps frames coming until it arrives.
-    fn ease(&mut self, kind: u8, id: i64, to: f32) -> f32 {
+    pub fn ease(&mut self, kind: u8, id: i64, to: f32) -> f32 {
         self.travel(kind, id, to, false)
     }
 
@@ -128,7 +134,7 @@ impl Ui {
             return to;
         }
         let mut s = self.eased.get(&(kind, id)).copied().unwrap_or_default();
-        self.animating |= if bounce { s.bounce(to, self.dt, 0.002) } else { s.glide(to, self.dt, 26.0, 0.002) };
+        self.animating |= if bounce { s.bounce(to, self.dt, 0.002) } else { s.glide(to, self.dt, QUICK, 0.002) };
         _ = if s.at == 0.0 && to == 0.0 { self.eased.remove(&(kind, id)) } else { self.eased.insert((kind, id), s) };
         s.at
     }
@@ -137,12 +143,39 @@ impl Ui {
     fn follow(&mut self, id: i64, to: f32) -> f32 {
         let mut s = self.eased.get(&(0, id)).copied().unwrap_or(Spring::rest(to));
         if self.motion == Motion::Full {
-            self.animating |= s.glide(to, self.dt, 26.0, 0.05);
+            self.animating |= s.glide(to, self.dt, SMOOTH, 0.05);
         } else {
             s = Spring::rest(to);
         }
         self.eased.insert((0, id), s);
         s.at
+    }
+
+    /// The same with a swing at the end.
+    fn swing(&mut self, id: i64, to: f32) -> f32 {
+        let mut s = self.eased.get(&(18, id)).copied().unwrap_or(Spring::rest(to));
+        if self.motion == Motion::Full {
+            self.animating |= s.bounce(to, self.dt, 0.05);
+        } else {
+            s = Spring::rest(to);
+        }
+        self.eased.insert((18, id), s);
+        s.at
+    }
+
+    fn card(&self, r: Rect) {
+        self.g.fill(r, 22.0, CARD);
+        self.g.stroke(r, 22.0, LINE);
+    }
+
+    /// Shows where you are in a list, brighter while it moves.
+    fn thumb(&mut self, id: i64, view: Rect, at: f32, to: f32, max: f32) {
+        let t = self.ease(19, id, ((at - to).abs() > 0.5) as u8 as f32);
+        if max > 0.0 {
+            let h = (view.h * view.h / (view.h + max)).max(36.0);
+            let r = rect(view.right() - 7.0, view.y + 4.0 + at.clamp(0.0, max) / max * (view.h - h - 8.0), 3.0, h);
+            self.g.fill(r, 1.5, fade(TEXT, 0.1 + 0.3 * t));
+        }
     }
 
     /// How far an area has faded in since it started showing `what`.
@@ -154,7 +187,7 @@ impl Ui {
         if self.motion == Motion::Off {
             *s = Spring::rest(1.0);
         }
-        self.animating |= s.glide(1.0, self.dt, 20.0, 0.002);
+        self.animating |= s.glide(1.0, self.dt, SCROLL, 0.002);
         s.at
     }
 
@@ -177,11 +210,23 @@ impl Ui {
         self.g.unfade(faded);
     }
 
-    /// Buttons give way a little while held down.
-    fn press(&mut self, id: i64, r: Rect, act: &Act) -> Undo {
+    /// Buttons come closer under the mouse (`t`) and give way while held down.
+    fn press(&mut self, id: i64, r: Rect, act: &Act, t: f32) -> Undo {
         let held = self.pressed.as_ref() == Some(act) && self.hot(act);
-        let t = self.pop(10, id, held as u8 as f32);
-        (false, self.g.pose(1.0 - 0.05 * t, (r.x + r.w / 2.0, r.y + r.h / 2.0), (0.0, 0.0)))
+        let held = self.ease(10, id, held as u8 as f32);
+        // Small ones need more to be noticed.
+        let k = if self.motion == Motion::Full { (36.0 / r.w).clamp(0.3, 1.0) } else { 0.0 };
+        (false, self.g.pose(1.0 + k * (0.05 * t - 0.1 * held), (r.x + r.w / 2.0, r.y + r.h / 2.0), (0.0, 0.0)))
+    }
+
+    /// How far below its place something still is, `i` steps into a cascade that started at `since`.
+    fn rise(&mut self, since: Instant, i: usize) -> f32 {
+        let t = (since.elapsed().as_secs_f32() - 0.03 * i.min(14) as f32) / 0.55;
+        if t >= 1.0 || self.motion != Motion::Full {
+            return 0.0;
+        }
+        self.animating = true;
+        self.g.snap(26.0 * (1.0 - ease_out(t)))
     }
 
     fn hot(&self, act: &Act) -> bool {
@@ -202,8 +247,8 @@ impl Ui {
 
     fn pill(&mut self, id: i64, r: Rect, text: &str, primary: bool, act: Act) {
         let t = self.glow(id, &act);
-        let (bg, fg) = if primary { (mix(0xfff2f2f4, 0xffd5d5d9, t), BLACK) } else { (mix(RAISED, 0xff2c2c30, t), TEXT) };
-        let old = self.press(id, r, &act);
+        let (bg, fg) = if primary { (mix(WHITE, 0xffdcdce0, t), BLACK) } else { (mix(RAISED, 0xff2f2f33, t), TEXT) };
+        let old = self.press(id, r, &act, t);
         self.g.fill(r, r.h / 2.0, bg);
         self.g.label(text, Font::Bold, r, Align::Center, fg);
         self.leave(old);
@@ -212,7 +257,7 @@ impl Ui {
 
     fn round(&mut self, id: i64, r: Rect, glyph: char, act: Act) {
         let t = self.glow(id, &act);
-        let old = self.press(id, r, &act);
+        let old = self.press(id, r, &act, t);
         self.g.fill(r, r.h / 2.0, fade(RAISED, t));
         self.g.icon(glyph, Font::Icon, r, mix(DIM, TEXT, t));
         self.leave(old);
@@ -224,109 +269,155 @@ impl Ui {
     fn draw_window_buttons(&mut self) {
         let w = self.g.w;
         for (i, (act, glyph)) in [(Act::Close, '\u{e8bb}'), (Act::Maximize, '\u{e922}'), (Act::Minimize, '\u{e921}')].into_iter().enumerate() {
-            let r = rect(w - 46.0 * (i + 1) as f32, 0.0, 46.0, 34.0);
-            let t = self.glow(-(i as i64) - 1, &act);
-            self.g.fill(r, 0.0, fade(if i == 0 { 0xffc42b1c } else { 0xff222225 }, t));
+            let id = -(i as i64) - 1;
+            let r = rect(w - 43.0 - 38.0 * i as f32, 8.0, 34.0, 34.0);
+            let t = self.glow(id, &act);
+            let old = self.press(id, r, &act, t);
+            self.g.fill(r, 17.0, fade(if i == 0 { RED } else { 0xff222225 }, t));
             self.g.icon(glyph, Font::IconSmall, r, mix(DIM, WHITE, t));
-            self.on(r, act);
+            self.leave(old);
+            // The corner of the screen counts as well.
+            let edge = if i == 0 { w } else { r.right() + 2.0 };
+            self.on(rect(r.x - 2.0, 0.0, edge - r.x + 2.0, 44.0), act);
         }
     }
 
     fn draw_island(&mut self) {
-        let max = self.g.w - 24.0;
-        let toast = self.toast.clone();
         let (dot, idle) = match self.link {
             Link::Online => {
-                let unread: i32 = self.chats.iter().filter(|c| !c.muted && !c.archived).map(|c| c.unread).sum();
+                let unread = self.unread();
                 (GREEN, if unread > 0 { format!("{unread} unread") } else { "Connected".into() })
             }
             Link::Connecting => (AMBER, "Connecting".into()),
             Link::Offline => (FAINT, "Offline".to_string()),
         };
-        let button = toast.as_ref().and_then(|t| t.button.as_ref()).map_or(0.0, |(l, _)| self.g.width(l, Font::Bold) + 34.0);
-        let to = match &toast {
-            Some(t) => {
-                let text = [(&t.over, Font::CaptionBold), (&t.title, Font::Bold), (&t.body, Font::Body)].map(|(s, f)| self.g.width(s, f));
-                let text = text.into_iter().fold(0.0, f32::max).clamp(60.0, 320.0);
-                let lines = !t.over.is_empty() as u8 + !t.title.is_empty() as u8 + !t.body.is_empty() as u8;
-                (79.0 + text + 12.0 + if button > 0.0 { button + 8.0 } else { 0.0 } + 44.0, [44.0, 44.0, 60.0, 78.0][lines as usize])
-            }
-            None => (self.g.width(&idle, Font::CaptionBold) + 40.0, 30.0),
+        let toast = self.toast.clone();
+        let room = self.g.w - 24.0;
+        // In a narrow window the popup drops below the window buttons.
+        let low = toast.as_ref().is_some_and(|t| (self.g.w + self.toast_size(t, room).0) / 2.0 > self.g.w - 142.0);
+        let y = 10.0 + 34.0 * self.ease(8, 0, low as u8 as f32);
+        let mut face = std::mem::take(&mut self.island);
+        self.paint_island(&mut face, toast, Some((dot, &idle)), (12.0, room, 0.5), y);
+        self.island = face;
+    }
+
+    fn toast_size(&self, t: &Toast, room: f32) -> (f32, f32) {
+        let text = [(&t.over, Font::CaptionBold), (&t.title, Font::Title), (&t.body, Font::Body)].map(|(s, f)| self.g.width(s, f));
+        let text = text.into_iter().fold(0.0, f32::max).clamp(90.0, 330.0);
+        let button = t.button.as_ref().map_or(0.0, |(l, _)| self.g.width(l, Font::Bold) + 46.0);
+        let h = [56.0, 56.0, 72.0, 96.0][t.lines()];
+        // Picture, text, button and the round close button.
+        ((h - 14.0 + 14.0 + text + 14.0 + button + 54.0).min(room), h)
+    }
+
+    /// One island, in the window or on the desktop. It changes its size with a little swing
+    /// while the old contents make way for the new ones. `x`: left edge, width, and where
+    /// in there it sits, from 0 to 1.
+    pub fn paint_island(&mut self, f: &mut Face, want: Option<Toast>, idle: Option<(Color, &str)>, (x, room, spot): (f32, f32, f32), y: f32) {
+        let same = match (&f.now, &want) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
         };
-        for (s, to) in self.island.iter_mut().zip([to.0.min(max), to.1]) {
+        let old = std::mem::replace(&mut f.now, want);
+        if !same {
+            (f.was, f.blend) = (old, Spring::default());
+        }
+        let size = |ui: &Self, t: &Option<Toast>| match (t, idle) {
+            (Some(t), _) => ui.toast_size(t, room),
+            (None, Some((_, text))) => (ui.g.width(text, Font::CaptionBold) + 40.0, 30.0),
+            (None, None) => (110.0, 32.0),
+        };
+        let to = size(self, &f.now);
+        for (s, to) in f.size.iter_mut().zip([to.0, to.1]) {
             match self.motion {
                 Motion::Full => self.animating |= s.bounce(to, self.dt, 0.1),
                 _ => *s = Spring::rest(to),
             }
         }
-        self.island_text += (1.0 - self.island_text) * (1.0 - (-self.dt * 11.0).exp());
-        if self.island_text > 0.99 || self.motion == Motion::Off {
-            self.island_text = 1.0;
-        } else {
-            self.animating = true;
+        if self.motion == Motion::Off {
+            f.blend = Spring::rest(1.0);
         }
+        self.animating |= f.blend.glide(1.0, self.dt, QUICK, 0.002);
 
-        let (w, h) = (self.island[0].at.max(30.0), self.island[1].at.max(24.0));
-        // In a narrow window the popup drops below the window buttons.
-        let low = toast.is_some() && (self.g.w + to.0.min(max)) / 2.0 > self.g.w - 142.0;
-        let y = 10.0 + 30.0 * self.ease(8, 0, low as u8 as f32);
-        let r = rect((self.g.w - w) / 2.0, y, w, h);
-        let radius = (h / 2.0).min(32.0);
-        if toast.is_some() {
-            for i in (1..8).rev() {
-                let d = i as f32 * 3.0;
-                self.g.fill(rect(r.x - d, r.y - d + 6.0, r.w + 2.0 * d, r.h + 2.0 * d), radius + d, 0x18000000);
-            }
+        let (w, h) = (f.size[0].at.max(30.0), f.size[1].at.max(24.0));
+        let r = rect(x + (room - w) * spot, y, w, h);
+        let radius = (h / 2.0).min(36.0);
+        if h > 40.0 {
+            self.g.shadow(r, radius, 24.0);
         }
         self.g.fill(r, radius, BLACK);
-        self.g.stroke(r, radius, 0x2effffff);
-        self.on(r, Act::Block);
+        self.g.stroke(r, radius, EDGE);
+        f.at = r;
+        // A message opens wherever it is clicked.
+        let act = f.now.as_ref().filter(|t| t.chat.is_some()).and_then(|t| t.button.clone());
+        self.on(r, act.map_or(Act::Block, |(_, act)| act));
         self.g.clip(r.inset(1.0));
-        let faded = self.g.fade(self.island_text);
-        match toast {
-            None => {
-                self.g.fill(rect(r.x + 13.0, r.y + r.h / 2.0 - 3.5, 7.0, 7.0), 3.5, dot);
-                self.g.label(&idle, Font::CaptionBold, rect(r.x + 27.0, r.y, r.w - 34.0, r.h), Align::Left, TEXT);
+        let middle = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let t = f.blend.at;
+        for (what, shown, live) in [(&f.was, (1.0 - t) * (1.0 - t), false), (&f.now, t, true)] {
+            if shown < 0.01 {
+                continue;
             }
-            Some(t) => {
-                let d = (h - 24.0).clamp(20.0, 52.0);
-                let icon = rect(r.x + 13.0, r.y + (h - d) / 2.0, d, d);
-                match &t.chat {
-                    Some(c) => self.avatar(c, icon),
-                    None => {
-                        self.g.fill(icon, d / 2.0, RAISED);
-                        self.g.icon(t.icon, Font::Icon, icon, TEXT);
-                    }
+            self.live = live;
+            let (w, h) = size(self, what);
+            let area = rect(middle.0 - w / 2.0, middle.1 - h / 2.0, w, h);
+            let old = self.grow(shown, 0.94, middle);
+            match (what, idle) {
+                (Some(t), _) => self.draw_toast(t, area),
+                (None, Some((dot, text))) => {
+                    self.g.fill(rect(area.x + 13.0, area.y + area.h / 2.0 - 3.5, 7.0, 7.0), 3.5, dot);
+                    self.g.label(text, Font::CaptionBold, rect(area.x + 27.0, area.y, area.w - 26.0, area.h), Align::Left, TEXT);
                 }
-                let close = rect(r.right() - 44.0, r.y + h / 2.0 - 16.0, 32.0, 32.0);
-                let mut right = close.x;
-                if let Some((label, act)) = &t.button {
-                    let b = rect(close.x - 8.0 - button, r.y + h / 2.0 - 18.0, button, 36.0);
-                    self.pill(-10, b, label, true, act.clone());
-                    right = b.x;
-                }
-                let x = icon.right() + 12.0;
-                let tw = right - x - 12.0;
-                let lines = [(&t.over, Font::CaptionBold, TEXT), (&t.title, Font::Bold, WHITE), (&t.body, Font::Body, DIM)];
-                let lines: Vec<_> = lines.into_iter().filter(|l| !l.0.is_empty()).collect();
-                let mut y = r.y + (h - lines.len() as f32 * 19.0) / 2.0;
-                for (text, font, color) in lines {
-                    self.g.label(text, font, rect(x, y, tw, 19.0), Align::Left, color);
-                    y += 19.0;
-                }
-                let hot = self.glow(-11, &Act::CloseIsland);
-                self.g.fill(close, 16.0, mix(RAISED, 0xff333338, hot));
-                self.g.icon('\u{e8bb}', Font::IconSmall, close, TEXT);
-                self.on(close, Act::CloseIsland);
-                if let Some(p) = t.percent {
-                    let bar = rect(r.x + 28.0, r.bottom() - 6.0, r.w - 56.0, 2.0);
-                    self.g.fill(bar, 1.0, RAISED);
-                    self.g.fill(rect(bar.x, bar.y, bar.w * p as f32 / 100.0, 2.0), 1.0, WHITE);
-                }
+                _ => {}
+            }
+            self.leave(old);
+        }
+        self.live = true;
+        if t == 1.0 {
+            f.was = None;
+        }
+        self.g.unclip();
+    }
+
+    fn draw_toast(&mut self, t: &Toast, r: Rect) {
+        let d = r.h - 28.0;
+        let icon = rect(r.x + 14.0, r.y + 14.0, d, d);
+        match &t.chat {
+            Some(c) => self.avatar(c, icon),
+            None => {
+                self.g.fill(icon, d / 2.0, RAISED);
+                self.g.icon(t.icon, if d > 60.0 { Font::IconBig } else { Font::Icon }, icon, TEXT);
             }
         }
-        self.g.unfade(faded);
-        self.g.unclip();
+        let close = rect(r.right() - 48.0, r.y + r.h / 2.0 - 17.0, 34.0, 34.0);
+        let mut right = close.x;
+        if let Some((label, act)) = &t.button {
+            let w = self.g.width(label, Font::Bold) + 36.0;
+            let b = rect(close.x - 10.0 - w, r.y + r.h / 2.0 - 19.0, w, 38.0);
+            self.pill(-10, b, label, true, act.clone());
+            right = b.x;
+        }
+        let x = icon.right() + 14.0;
+        let lines = [(&t.over, Font::CaptionBold, DIM, 18.0), (&t.title, Font::Title, WHITE, 24.0), (&t.body, Font::Body, DIM, 21.0)];
+        let lines = lines.into_iter().filter(|l| !l.0.is_empty());
+        let mut y = r.y + (r.h - lines.clone().map(|l| l.3).sum::<f32>()) / 2.0;
+        for (text, font, color, h) in lines {
+            self.g.label(text, font, rect(x, y, right - x - 14.0, h), Align::Left, color);
+            y += h;
+        }
+        let hot = self.glow(-11, &Act::CloseIsland);
+        let old = self.press(-11, close, &Act::CloseIsland, hot);
+        self.g.fill(close, 17.0, mix(RAISED, 0xff333338, hot));
+        self.g.icon('\u{e8bb}', Font::IconSmall, close, mix(DIM, WHITE, hot));
+        self.leave(old);
+        self.on(close, Act::CloseIsland);
+        if let Some(p) = t.percent {
+            let bar = rect(r.x + 30.0, r.bottom() - 7.0, r.w - 60.0, 3.0);
+            let shown = self.follow(4, p as f32) / 100.0;
+            self.g.fill(bar, 1.5, RAISED);
+            self.g.fill(rect(bar.x, bar.y, (bar.w * shown).max(3.0), 3.0), 1.5, WHITE);
+        }
     }
 
     // -------------------------------------------------------- shared pieces
@@ -334,8 +425,9 @@ impl Ui {
     fn avatar(&mut self, c: &Chat, r: Rect) {
         let radius = r.w / 2.0;
         if let Some(p) = c.photo.as_ref().filter(|_| self.settings.on(Toggle::Avatars)) {
-            let key = Self::avatar_key(p);
-            self.want(key, &ImageSrc::Avatar(p.clone()), 56.0);
+            // The large one in the island is a picture of its own.
+            let (key, side) = if r.w > 60.0 { (Self::avatar_key(p) ^ 0xb16, 72.0) } else { (Self::avatar_key(p), 56.0) };
+            self.want(key, &ImageSrc::Avatar(p.clone()), side);
             if self.picture(key, r, radius) {
                 return;
             }
@@ -346,7 +438,11 @@ impl Ui {
             return self.g.icon('\u{e734}', Font::Icon, r, TEXT);
         }
         let initials: String = c.name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).collect();
-        let font = if r.w > 44.0 { Font::Title } else { Font::Bold };
+        let font = match r.w {
+            60.0.. => Font::Huge,
+            44.0.. => Font::Title,
+            _ => Font::Bold,
+        };
         self.g.label(&initials.to_uppercase(), font, r, Align::Center, TEXT);
     }
 
@@ -408,7 +504,7 @@ impl Ui {
     fn boxed_field(&mut self, f: Field, r: Rect, hint: &str, mask: bool) {
         let t = self.ease(3, f as i64, (self.focus == Some(f)) as u8 as f32);
         self.g.fill(r, 14.0, CARD);
-        self.g.stroke(r, 14.0, mix(LINE, 0xff55555a, t));
+        self.g.stroke(r, 14.0, mix(LINE, 0x66ffffff, t));
         self.field(f, rect(r.x + 16.0, r.y, r.w - 32.0, r.h), hint, mask);
     }
 
@@ -475,8 +571,14 @@ impl Ui {
             screen => {
                 let y = h / 2.0 - 150.0;
                 let setup = self.settings.key().is_none();
+                let paused = setup && screen == Screen::Phone && self.settings.paused > net::now();
+                let go = if paused && !busy { "Try anyway" } else { go };
                 let hint = |h: &str| if h.is_empty() { "Checked without ever being sent".to_string() } else { format!("Hint: {h}") };
                 let (title, sub, field) = match &screen {
+                    Screen::Phone if paused => {
+                        let (at, now) = (self.settings.paused, net::now());
+                        ("Not yet", format!("Telegram takes no new keys until about {}, {}", win::day_name(at, now), win::clock(at)), "+1 555 010 0100")
+                    }
                     Screen::Phone if setup => ("Log in", "Your phone number with country code".into(), "+1 555 010 0100"),
                     Screen::Phone => ("Your phone number", "Telegram sends a code to your other devices".into(), "+1 555 010 0100"),
                     Screen::SetupCode => ("First code", "Telegram has just sent you a message with it".into(), "Code"),
@@ -491,13 +593,17 @@ impl Ui {
                 self.boxed_field(Field::First, rect(x, y + 76.0, cw, 46.0), field, matches!(screen, Screen::Password(_)));
                 self.pill(5, rect(x, y + 138.0, cw, 46.0), go, true, Act::Submit);
                 let (label, act) = match screen {
-                    Screen::Phone if setup => ("Connection settings", Act::ChangeApi),
+                    Screen::Phone if setup => ("I have an API key", Act::ChangeApi),
                     Screen::SetupCode => ("Use another number", Act::UsePhone),
                     _ => ("Back to QR code", Act::UseQr),
                 };
                 self.pill(6, rect(x, y + 194.0, cw, 46.0), label, false, act);
                 let mut y = y + 254.0;
-                if screen == Screen::Phone && setup {
+                if paused {
+                    line(self, y, "Too many tries, says my.telegram.org. Each new one can make it wait", Font::Caption, FAINT);
+                    line(self, y + 18.0, "longer. A key from Telegram or from another account works right away.", Font::Caption, FAINT);
+                    y += 48.0;
+                } else if screen == Screen::Phone && setup {
                     line(self, y, "First time only: this also creates an API key in your Telegram", Font::Caption, FAINT);
                     line(self, y + 18.0, "account, which every unofficial app needs. You get two codes.", Font::Caption, FAINT);
                     y += 48.0;
@@ -550,7 +656,7 @@ impl Ui {
                 if s.at != to {
                     // Far away moves start just outside the view.
                     s.at = s.at.clamp(scroll - row, scroll + view.h + row);
-                    self.animating |= s.glide(to, self.dt, 18.0, 0.2);
+                    self.animating |= s.glide(to, self.dt, SMOOTH, 0.2);
                 }
                 at = s.at;
             }
@@ -563,8 +669,9 @@ impl Ui {
         shown.sort_by(|a, b| a.2.total_cmp(&b.2));
         for (id, at, away, remote) in shown {
             let c = self.chat(id).or_else(|| self.found.iter().flatten().find(|c| c.id == id)).cloned();
-            let r = rect(r.x + 8.0, top + self.g.snap(at) - scroll, r.w - 16.0, row - 4.0);
-            if away > row * 0.5 {
+            let late = self.rise(self.born[0], ((at - scroll) / row).max(0.0) as usize);
+            let r = rect(r.x + 8.0, top + self.g.snap(at) - scroll + late, r.w - 16.0, row - 4.0);
+            if away > 1.0 {
                 self.g.fill(r, 18.0, mix(BLACK, RAISED, away / row));
             }
             if let Some(c) = c {
@@ -581,6 +688,7 @@ impl Ui {
         };
         self.g.label(note, Font::Caption, rect(r.x, end + 6.0, r.w, 24.0), Align::Center, FAINT);
         self.g.unclip();
+        self.thumb(0, view, self.list_scroll.0.at, self.list_scroll.1, max);
         if self.more_chats && !self.loading_chats && !searching && end < view.bottom() + 600.0 && self.link == Link::Online {
             self.loading_chats = true;
             self.send(Cmd::MoreChats);
@@ -591,7 +699,7 @@ impl Ui {
         let search = rect(r.x + 12.0, r.y + 6.0, r.w - 68.0, 40.0);
         let t = self.ease(3, Field::Search as i64, (self.focus == Some(Field::Search)) as u8 as f32);
         self.g.fill(search, 20.0, CARD);
-        self.g.stroke(search, 20.0, mix(LINE, 0xff55555a, t));
+        self.g.stroke(search, 20.0, mix(LINE, 0x66ffffff, t));
         self.g.icon('\u{e721}', Font::Icon, rect(search.x + 6.0, search.y, 34.0, 40.0), FAINT);
         self.field(Field::Search, rect(search.x + 42.0, search.y, search.w - 58.0, 40.0), "Search", false);
         self.round(-20, rect(r.right() - 48.0, r.y + 7.0, 38.0, 38.0), '\u{e713}', Act::Settings);
@@ -602,7 +710,7 @@ impl Ui {
         if self.motion == Motion::Off {
             return Spring::rest(to);
         }
-        self.animating |= s.glide(to, self.dt, 22.0, 0.3);
+        self.animating |= s.glide(to, self.dt, SCROLL, 0.3);
         s
     }
 
@@ -670,9 +778,9 @@ impl Ui {
         if self.motion == Motion::Off || (filled > 0.0 && !o.loading && o.rows.iter().all(|r| r.msg.id < 0)) {
             o.shown = Spring::rest(1.0);
         }
-        self.animating |= filled > 0.0 && o.shown.glide(1.0, self.dt, 20.0, 0.002);
+        self.animating |= filled > 0.0 && o.shown.glide(1.0, self.dt, SCROLL, 0.002);
         self.g.clip(view);
-        let old = self.arrive(if filled > 0.0 { o.shown.at } else { 1.0 }, (0.0, 10.0));
+        let old = self.arrive(if filled > 0.0 { o.shown.at } else { 1.0 }, (0.0, 0.0));
         self.draw_rows(&mut o, &chat, view);
         self.leave(old);
         self.g.unclip();
@@ -703,7 +811,7 @@ impl Ui {
             let b = rect(pane.right() - 58.0, composer.y - 54.0, 40.0, 40.0);
             let old = self.grow(t, 0.7, (b.x + 20.0, b.y + 20.0));
             self.g.fill(b, 20.0, BLACK);
-            self.g.stroke(b, 20.0, 0x2effffff);
+            self.g.stroke(b, 20.0, EDGE);
             self.g.icon('\u{e70d}', Font::Icon, b, TEXT);
             self.leave(old);
             self.on(b, Act::ToBottom);
@@ -766,6 +874,9 @@ impl Ui {
         let mut i = o.rows.len();
         while i > 0 && y > view.y - 40.0 {
             i -= 1;
+            // The newest message leads, older ones follow.
+            let late = self.rise(o.born, o.rows.len() - 1 - i);
+            let settled = self.g.pose(1.0, (0.0, 0.0), (0.0, late));
             let (day, grouped) = self.measure(o, i, chat, view.w);
             let row = &o.rows[i];
             let h = row.lay.as_ref().unwrap().h;
@@ -789,6 +900,7 @@ impl Ui {
                 self.g.label(&label, Font::CaptionBold, pill, Align::Center, DIM);
                 y -= 40.0;
             }
+            self.g.unpose(settled);
         }
         if i == 0 {
             // Reached the top of what is loaded: do not scroll past it.
@@ -1115,7 +1227,8 @@ impl Ui {
         let ready = self.edits[Field::Composer as usize].text.iter().any(|c| *c > 32);
         let t = self.pop(6, 0, ready as u8 as f32);
         let s = rect(r.right() - 42.0, base, 36.0, 36.0);
-        let held = self.press(-24, s, &Act::Send);
+        let near = self.glow(-25, &Act::Send);
+        let held = self.press(-25, s, &Act::Send, near * t.min(1.0));
         let old = self.g.pose(0.88 + 0.12 * t, (s.x + 18.0, s.y + 18.0), (0.0, 0.0));
         self.g.fill(s, 18.0, mix(RAISED, WHITE, t));
         self.g.icon(if o.editing.is_some() { '\u{e73e}' } else { '\u{e74a}' }, Font::Icon, s, mix(FAINT, BLACK, t));
@@ -1162,7 +1275,7 @@ impl Ui {
         self.on(rect(0.0, 0.0, self.g.w, self.g.h), Act::CloseMenu);
         let old = self.grow(t, 0.88, (x.clamp(r.x, r.right()), y.clamp(r.y, r.bottom())));
         self.g.fill(r, 22.0, BLACK);
-        self.g.stroke(r, 22.0, 0x2effffff);
+        self.g.stroke(r, 22.0, EDGE);
         self.on(r, Act::Block);
         for (i, emoji) in ["👍", "❤", "😂", "🔥", "😢"].into_iter().enumerate() {
             let b = rect(r.x + 10.0 + i as f32 * 43.5, r.y + 9.0, 42.0, 38.0);
@@ -1230,7 +1343,7 @@ impl Ui {
     // -------------------------------------------------------- settings
 
     fn draw_settings(&mut self, pane: Rect) {
-        const TABS: [&str; 5] = ["Look", "Chats", "Privacy", "Network", "Account"];
+        const TABS: [&str; 6] = ["Look", "Chats", "Alerts", "Privacy", "Network", "Account"];
         let w = (pane.w - 48.0).min(560.0);
         let x = pane.x + (pane.w - w) / 2.0;
         self.pane_scroll.0 = self.glide(self.pane_scroll);
@@ -1238,19 +1351,26 @@ impl Ui {
         let tab = self.tab.min(TABS.len() - 1);
         let t = self.enter(2, tab as i64);
         self.g.clip(view);
-        let old = self.arrive(t, (0.0, 12.0));
+        let old = self.arrive(t, (0.0, 0.0));
+        self.wave = (0, None);
+        self.next_wave();
         let top = view.y + 8.0 - self.g.snap(self.pane_scroll.0.at);
         let mut y = top;
         match tab {
             0 => self.tab_look(x, &mut y, w),
             1 => self.tab_chats(x, &mut y, w),
-            2 => self.tab_privacy(x, &mut y, w),
-            3 => self.tab_network(x, &mut y, w),
+            2 => self.tab_alerts(x, &mut y, w),
+            3 => self.tab_privacy(x, &mut y, w),
+            4 => self.tab_network(x, &mut y, w),
             _ => self.tab_account(x, &mut y, w),
+        }
+        if let Some(pose) = self.wave.1.take() {
+            self.g.unpose(pose);
         }
         self.leave(old);
         self.g.unclip();
         self.pane_max = (y - top + 24.0 - view.h).max(0.0);
+        self.thumb(1, view, self.pane_scroll.0.at, self.pane_scroll.1, self.pane_max);
         self.pane_scroll.1 = self.pane_scroll.1.min(self.pane_max);
 
         // Title and tabs stay put above the scrolling part.
@@ -1267,7 +1387,7 @@ impl Ui {
     fn tab_look(&mut self, x: f32, y: &mut f32, w: f32) {
         // A live sample of the colour and text size below.
         let card = rect(x, *y, w, 118.0);
-        self.g.fill(card, 20.0, CARD);
+        self.card(card);
         let accent = self.accent();
         for (i, (text, out)) in [("How does this look?", false), ("Just right", true)].into_iter().enumerate() {
             let bw = self.g.width(text, Font::Msg) + 28.0;
@@ -1279,13 +1399,14 @@ impl Ui {
 
         self.section(x, y, "Accent colour");
         let gap = (w - 36.0 - 40.0) / (ACCENTS.len() - 1) as f32;
-        self.g.fill(rect(x, *y, w, 68.0), 20.0, CARD);
+        self.card(rect(x, *y, w, 68.0));
         let at = self.follow(3, self.settings.get(Choice::Accent) as f32 * gap);
         self.g.stroke(rect(x + 14.0 + at, *y + 10.0, 48.0, 48.0), 24.0, TEXT);
         for (i, a) in ACCENTS.iter().enumerate() {
             let c = rect(x + 18.0 + i as f32 * gap, *y + 14.0, 40.0, 40.0);
             let act = Act::Pick(Choice::Accent, i as u8);
-            let old = self.press(-80 - i as i64, c, &act);
+            let near = self.glow(-80 - i as i64, &act);
+            let old = self.press(-80 - i as i64, c, &act, near);
             self.g.fill(c, 20.0, a.link);
             self.leave(old);
             self.on(c, act);
@@ -1311,19 +1432,12 @@ impl Ui {
     fn tab_chats(&mut self, x: f32, y: &mut f32, w: f32) {
         self.section(x, y, "Writing");
         self.toggles(x, y, w, &[(Toggle::EnterSends, "Enter sends", "Off: Enter starts a new line, Ctrl+Enter sends")]);
-        self.section(x, y, "New messages");
-        let rows = [
-            (Toggle::Popups, "Show in the island", "Muted chats never appear"),
-            (Toggle::Previews, "Include the text", "Off: shows only who wrote"),
-            (Toggle::Sound, "Play a sound", "The Windows chat sound"),
-        ];
-        self.toggles(x, y, w, &rows);
         self.section(x, y, "Scroll speed");
         self.choice(x, y, w, Choice::Scroll, &["Slow", "Normal", "Fast"]);
         self.section(x, y, "Shortcuts");
         let keys =
             [("Search", "Ctrl + F"), ("Next or previous chat", "Alt + Up / Down"), ("Edit last message", "Up"), ("Settings", "Ctrl + ,"), ("Go back", "Esc")];
-        self.g.fill(rect(x, *y, w, keys.len() as f32 * 38.0 + 12.0), 20.0, CARD);
+        self.card(rect(x, *y, w, keys.len() as f32 * 38.0 + 12.0));
         *y += 6.0;
         for (what, key) in keys {
             self.g.label(what, Font::Body, rect(x + 18.0, *y, w - 36.0, 38.0), Align::Left, TEXT);
@@ -1331,6 +1445,37 @@ impl Ui {
             *y += 38.0;
         }
         *y += 14.0;
+    }
+
+    fn tab_alerts(&mut self, x: f32, y: &mut f32, w: f32) {
+        self.section(x, y, "Receive messages");
+        self.choice(x, y, w, Choice::Idle, &["Always", "While minimised", "While open"]);
+        *y -= 16.0;
+        let about = match self.settings.get(Choice::Idle) {
+            0 => "Closing the window keeps the app near the clock. Quit it there with a right-click.",
+            1 => "Closing the window quits the app.",
+            _ => "Minimised, the app disconnects completely: no traffic, no messages.",
+        };
+        self.note(x, y, w, about);
+        self.toggles(x, y, w, &[(Toggle::Autostart, "Start with Windows", "Without a window, just to receive messages")]);
+
+        self.section(x, y, "Popups");
+        let rows = [
+            (Toggle::Popups, "Show new messages", "Muted and archived chats never appear"),
+            (Toggle::Desktop, "On the desktop", "At the top of the screen while another window is in front"),
+            (Toggle::Previews, "Include the text", "Off: shows only who wrote"),
+            (Toggle::Quiet, "Quiet in full screen", "Nothing over games, films and presentations"),
+            (Toggle::Sound, "Play a sound", "The Windows chat sound"),
+        ];
+        self.toggles(x, y, w, &rows);
+        self.section(x, y, "From");
+        self.choice(x, y, w, Choice::Who, &["Everyone", "No channels", "People only"]);
+        self.section(x, y, "Where on the desktop");
+        self.choice(x, y, w, Choice::Spot, &["Left", "Centre", "Right"]);
+        self.section(x, y, "How long");
+        self.choice(x, y, w, Choice::Stay, &["4 s", "6 s", "10 s", "20 s"]);
+        self.pill(-66, rect(x, *y, w, 46.0), "Show an example", false, Act::Example);
+        *y += 56.0;
     }
 
     fn tab_privacy(&mut self, x: f32, y: &mut f32, w: f32) {
@@ -1356,7 +1501,7 @@ impl Ui {
                 *y += 54.0;
             }
             Some(list) => {
-                self.g.fill(rect(x, *y, w, list.len() as f32 * 58.0), 20.0, CARD);
+                self.card(rect(x, *y, w, list.len() as f32 * 58.0));
                 for (i, d) in list.iter().enumerate() {
                     self.g.label(&d.name, Font::Bold, rect(x + 18.0, *y + 10.0, w - 130.0, 20.0), Align::Left, TEXT);
                     self.g.label(&d.place, Font::Caption, rect(x + 18.0, *y + 31.0, w - 130.0, 18.0), Align::Left, DIM);
@@ -1374,8 +1519,6 @@ impl Ui {
     }
 
     fn tab_network(&mut self, x: f32, y: &mut f32, w: f32) {
-        self.section(x, y, "Background");
-        self.toggles(x, y, w, &[(Toggle::Sleep, "Sleep when minimised", "Disconnects completely. No traffic, no CPU, no notifications")]);
         self.section(x, y, "Proxy");
         self.boxed_field(Field::Proxy, rect(x, *y, w - 110.0, 46.0), "SOCKS5, e.g. 127.0.0.1:9050 for Tor", false);
         self.pill(-61, rect(x + w - 100.0, *y, 100.0, 46.0), "Apply", false, Act::ApplyProxy);
@@ -1384,7 +1527,7 @@ impl Ui {
     }
 
     fn tab_account(&mut self, x: f32, y: &mut f32, w: f32) {
-        self.g.fill(rect(x, *y, w, 76.0), 20.0, CARD);
+        self.card(rect(x, *y, w, 76.0));
         self.g.fill(rect(x + 16.0, *y + 14.0, 48.0, 48.0), 24.0, self.accent().bubble);
         let initial: String = self.me.chars().take(1).flat_map(char::to_uppercase).collect();
         self.g.label(&initial, Font::Title, rect(x + 16.0, *y + 14.0, 48.0, 48.0), Align::Center, self.g.link);
@@ -1408,7 +1551,18 @@ impl Ui {
 
     // Building blocks. Each one moves `y` below itself.
 
-    fn section(&self, x: f32, y: &mut f32, name: &str) {
+    /// What follows arrives together, a moment after what came before.
+    fn next_wave(&mut self) {
+        let i = self.wave.0;
+        let dy = self.rise(self.born[1], i * 2);
+        if let Some(pose) = self.wave.1.take() {
+            self.g.unpose(pose);
+        }
+        self.wave = (i + 1, Some(self.g.pose(1.0, (0.0, 0.0), (0.0, dy))));
+    }
+
+    fn section(&mut self, x: f32, y: &mut f32, name: &str) {
+        self.next_wave();
         self.g.label(name, Font::CaptionBold, rect(x + 4.0, *y, 300.0, 18.0), Align::Left, DIM);
         *y += 26.0;
     }
@@ -1419,7 +1573,7 @@ impl Ui {
     }
 
     fn toggles(&mut self, x: f32, y: &mut f32, w: f32, rows: &[(Toggle, &str, &str)]) {
-        self.g.fill(rect(x, *y, w, rows.len() as f32 * 62.0), 20.0, CARD);
+        self.card(rect(x, *y, w, rows.len() as f32 * 62.0));
         for (i, (t, name, about)) in rows.iter().enumerate() {
             let r = rect(x, *y, w, 62.0);
             if i > 0 {
@@ -1427,11 +1581,18 @@ impl Ui {
             }
             self.g.label(name, Font::Bold, rect(x + 18.0, r.y + 11.0, w - 100.0, 20.0), Align::Left, TEXT);
             self.g.label(about, Font::Caption, rect(x + 18.0, r.y + 32.0, w - 100.0, 18.0), Align::Left, DIM);
-            let a = self.pop(7, *t as i64, self.settings.on(*t) as u8 as f32);
-            let k = rect(r.right() - 64.0, r.y + 18.0, 46.0, 26.0);
-            self.g.fill(k, 13.0, mix(0xff2c2c30, self.g.link, a));
-            self.g.fill(rect(k.x + 3.0 + a * 20.0, k.y + 3.0, 20.0, 20.0), 10.0, mix(DIM, BLACK, a));
-            self.on(r, Act::Toggle(*t));
+            let a = self.swing(-100 - *t as i64, self.settings.on(*t) as u8 as f32 * 100.0) / 100.0;
+            let act = Act::Toggle(*t);
+            let near = self.glow(-900 - *t as i64, &act);
+            let held = self.pressed.as_ref() == Some(&act) && self.hot(&act);
+            let held = self.ease(16, *t as i64, held as u8 as f32);
+            let k = rect(r.right() - 66.0, r.y + 17.0, 48.0, 28.0);
+            self.g.fill(k, 14.0, mix(mix(RAISED, 0xff2f2f33, near), WHITE, a));
+            self.g.stroke(k, 14.0, LINE);
+            // The knob stretches while held, towards where it will go.
+            let knob = 22.0 + 4.0 * held;
+            self.g.fill(rect(k.x + 3.0 + a * (42.0 - knob), k.y + 3.0, knob, 22.0), 11.0, mix(DIM, BLACK, a));
+            self.on(r, act);
             *y += 62.0;
         }
         *y += 24.0;
@@ -1446,16 +1607,26 @@ impl Ui {
     /// A row of options with a marker that slides to the chosen one.
     fn segments(&mut self, id: i64, r: Rect, names: &[&str], now: usize, act: impl Fn(usize) -> Act) {
         self.g.fill(r, r.h / 2.0, CARD);
+        self.g.stroke(r, r.h / 2.0, LINE);
         let cell = (r.w - 8.0) / names.len() as f32;
-        let at = self.follow(id, now as f32 * 100.0) / 100.0;
-        self.g.fill(rect(r.x + 4.0 + at * cell, r.y + 4.0, cell, r.h - 8.0), r.h / 2.0 - 4.0, 0xff2c2c30);
+        // One edge hurries ahead and swings, the other follows: the marker stretches on its way.
+        let left = self.follow(id, now as f32 * 100.0) / 100.0;
+        let right = self.swing(id, now as f32 * 100.0) / 100.0 + 1.0;
+        let wide = ((right - left) * cell).max(r.h);
+        let marker = rect(r.x + 4.0 + left * cell, r.y + 4.0, wide.min(r.w - 8.0 - left * cell), r.h - 8.0);
+        let font = if cell < 76.0 { Font::CaptionBold } else { Font::Bold };
+        let place = |i: usize| rect(r.x + 4.0 + i as f32 * cell, r.y, cell, r.h);
         for (i, name) in names.iter().enumerate() {
-            let b = rect(r.x + 4.0 + i as f32 * cell, r.y, cell, r.h);
             let act = act(i);
-            let lit = self.glow(-1000 - id * 10 - i as i64, &act).max(1.0 - (at - i as f32).abs().min(1.0));
-            self.g.label(name, Font::Bold, b, Align::Center, mix(DIM, TEXT, lit));
-            self.on(b, act);
+            let hot = self.glow(-1000 - id * 10 - i as i64, &act);
+            self.g.label(name, font, place(i), Align::Center, mix(DIM, TEXT, hot));
+            self.on(place(i), act);
         }
+        // The names turn black exactly where the marker is.
+        self.g.fill(marker, marker.h / 2.0, WHITE);
+        self.g.clip(marker);
+        names.iter().enumerate().for_each(|(i, name)| self.g.label(name, font, place(i), Align::Center, BLACK));
+        self.g.unclip();
     }
 }
 

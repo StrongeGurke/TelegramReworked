@@ -33,6 +33,8 @@ pub struct Chat {
     pub status: String,
     /// Newest outgoing message the other side has read.
     pub read_out: i32,
+    /// Newest message, so that nothing is counted twice after a reconnect.
+    pub last: i32,
     pub photo: Option<ChatPhoto>,
 }
 
@@ -87,6 +89,8 @@ pub struct Attachment {
 pub struct Msg {
     pub id: i32,
     pub out: bool,
+    /// Sent "without sound".
+    pub silent: bool,
     pub service: bool,
     pub sender: String,
     pub sender_id: ChatId,
@@ -255,6 +259,10 @@ pub enum Ev {
     ReadOut {
         chat: ChatId,
         max: i32,
+    },
+    Muted {
+        chat: ChatId,
+        on: bool,
     },
     Typing(ChatId),
     Status {

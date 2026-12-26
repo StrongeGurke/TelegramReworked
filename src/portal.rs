@@ -279,13 +279,16 @@ fn json_text(json: &str, name: &str) -> Option<String> {
     }
 }
 
+/// How the message about Telegram's own limit starts.
+pub const TOO_MANY: &str = "Too many tries";
+
 /// Turn a refusal from the site into one readable line.
 fn complaint(body: &str) -> String {
     let text = json_text(body, "text").unwrap_or_else(|| visible(body));
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let low = text.to_lowercase();
     if low.contains("too many") || low.contains("flood") {
-        "Too many tries. Telegram paused this for now, wait until tomorrow".into()
+        format!("{TOO_MANY}. Telegram paused this for now, wait until tomorrow")
     } else if text.is_empty() || text.len() > 160 {
         "my.telegram.org refused the request. Try again later.".into()
     } else {
@@ -431,7 +434,7 @@ mod tests {
                 *n.lock().unwrap() += 1;
                 Ok(reply.clone().into_bytes())
             };
-            assert!(Portal::with(Box::new(send), "+15550100100").err().unwrap().contains("Too many tries"));
+            assert!(Portal::with(Box::new(send), "+15550100100").err().unwrap().contains(TOO_MANY));
             assert_eq!(*tries.lock().unwrap(), 1);
         }
     }

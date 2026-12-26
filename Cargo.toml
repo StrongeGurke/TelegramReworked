@@ -1,8 +1,8 @@
 [package]
 name = "telegram-reworked"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Unofficial Telegram client for Windows 11: native, AMOLED black, silent when idle."
+description = "Unofficial Telegram client for Windows 11: native, AMOLED black, private."
 license = "MIT"
 publish = false
 
@@ -30,6 +30,7 @@ features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
@@ -44,6 +45,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

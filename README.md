@@ -1,7 +1,8 @@
 # TelegramReworked
 
 An **unofficial** Telegram client for Windows 11, written from scratch in Rust.
-Pure black for OLED screens, one small executable, and nothing running in the background.
+Pure black for OLED screens, one small executable, and new messages in an island at the
+top of your desktop.
 
 ![Chat window with a message popup](docs/screenshot.png)
 
@@ -26,27 +27,40 @@ key stays encrypted on your PC. By creating it you accept Telegram's
 
 This project does not borrow the key of an official app, because that breaks Telegram's
 terms and could put your account at risk. If you already have a key, enter it under
-**Connection settings** on the login screen. You can set a proxy there too.
+**I have an API key** on the login screen. You can set a proxy there too.
 
 **"Too many tries"?** That is a temporary limit by Telegram, and no app can lift it. Stop
-trying, ideally until the next day, then try once.
+trying, ideally until the next day, then try once. The app remembers when it happened and
+tells you when to try again. A key you already have works right away.
 
 ## Quiet by design
 
-Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.3.0:
+Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.4.0:
 
 | | CPU | Memory (private) | Connections |
 | --- | --- | --- | --- |
-| Window open, idle | **0 frames drawn**, below 0.5 % of one core | ~95 MB, mostly the graphics driver | 1 |
-| Minimised | **0.00 %** | ~11 MB | **0** |
+| Window open, idle | **0 frames drawn**, below 0.5 % of one core | ~85 MB, mostly the graphics driver | 1 |
+| Minimised or closed | **0.00 %** | ~40 MB | 1, or **0** with *While open* |
 
 What is left while idle comes from the graphics driver and from Windows messages sent to
 every window, not from this app doing work.
 
-- No tray icon, no autostart, no updater, no telemetry, no crash reports.
-- Closing the window ends the program.
-- Minimised means disconnected, so **you get no notifications while minimised**.
-  You can turn this off in the settings.
+- No updater, no telemetry, no crash reports. Starting with Windows is off until you turn it on.
+- **Closing the window keeps the app running** near the clock, with one connection to
+  Telegram, so that messages still arrive. Right-click the icon there to quit.
+- Do not want that? *Settings → Alerts → Receive messages*:
+  - **While minimised**: closing the window ends the program.
+  - **While open**: minimising also disconnects completely. No traffic, no messages.
+
+## Messages on your desktop
+
+While another window is in front, a new message drops in at the top of the screen. It never
+takes the focus, clicks beside it go to whatever is underneath, and its window exists only
+while it shows something. It waits while your mouse is on it. Click it to open the chat.
+
+You choose whose messages appear, whether the text is shown, where on the screen, for how
+long, and with or without a sound. Muted and archived chats never pop up, and nothing
+appears over full-screen apps unless you allow it.
 
 ## Smooth when it moves
 
@@ -86,9 +100,10 @@ Windows setting *Animation effects*.
 | Page | What you can change |
 | --- | --- |
 | Look | Accent colour, message text size, animations, compact chat list, window position, always on top |
-| Chats | `Enter` sends or starts a new line, message popups, text in popups, sound, scroll speed |
+| Chats | `Enter` sends or starts a new line, scroll speed |
+| Alerts | When to receive messages, start with Windows, popups in the app and on the desktop, whose, where, how long, text, sound, full-screen apps |
 | Privacy | Screen capture, loading photos and profile photos, account lock down, logged-in devices |
-| Network | Sleep when minimised, SOCKS5 proxy |
+| Network | SOCKS5 proxy |
 | Account | Log out and wipe |
 
 ### What it cannot do for you
@@ -144,6 +159,7 @@ published program, and Telegram ties it to the account that created it.
 | `gfx.rs`, `image.rs` | Direct2D, safe picture decoding |
 | `net.rs` | Everything that talks to Telegram, on [grammers](https://codeberg.org/Lonami/grammers) |
 | `portal.rs` | One-time key setup at my.telegram.org |
+| `pop.rs` | The island on the desktop |
 | `motion.rs` | Springs |
 | `vault.rs`, `files.rs`, `win.rs` | Encrypted storage, file safety, Windows helpers |
 

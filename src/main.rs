@@ -12,6 +12,7 @@ mod image;
 mod model;
 mod motion;
 mod net;
+mod pop;
 mod portal;
 mod ui;
 mod vault;
@@ -19,7 +20,7 @@ mod view;
 mod win;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     sync::{
         Arc,
@@ -36,18 +37,27 @@ use windows::{
         System::{LibraryLoader::GetModuleHandleW, ProcessStatus::EmptyWorkingSet, Threading::*},
         UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::Ime::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{Result, w},
+    core::{PCWSTR, Result, w},
 };
 
 use crate::{
     gfx::Gfx,
     model::{Cmd, Ev},
+    motion::Motion,
     ui::{Act, Ui},
-    vault::Toggle,
+    vault::{Choice, Toggle},
 };
 
 const WM_NET: u32 = WM_APP;
+/// Bring the window back, however it is hidden.
+const WM_SUMMON: u32 = WM_APP + 1;
+/// Something happened on the icon near the clock.
+const WM_TRAY: u32 = WM_APP + 2;
+/// Quit, as opposed to just closing the window.
+const WM_LEAVE: u32 = WM_APP + 3;
 const DEMO_PING: usize = 2;
+/// Names the window and the mutex. Development builds may run next to the installed app.
+const CLASS: PCWSTR = if cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") };
 
 struct App {
     ui: Ui,
@@ -55,7 +65,11 @@ struct App {
     pending: Arc<AtomicBool>,
 }
 
-thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Explorer sends this after it restarted.
+    static TASKBAR: Cell<u32> = const { Cell::new(0) };
+}
 
 /// Run `f` on the app unless we are being re-entered by a synchronous message.
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -69,21 +83,36 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let arg = |name| std::env::args().any(|a| a == name);
+    // `--background` is how Windows starts it, `--quit` is how the installer stops it.
+    let (demo, background, quit) = (arg("--demo"), arg("--background"), arg("--quit"));
     unsafe {
         // One instance only: two processes sharing a session key confuse the server.
-        // The demo has no session, and development builds may run next to the installed app.
-        let _instance = CreateMutexW(None, true, if cfg!(debug_assertions) { w!("TelegramReworked.test") } else { w!("TelegramReworked") })?;
+        // The demo has no session.
+        let _instance = CreateMutexW(None, true, CLASS)?;
         if GetLastError() == ERROR_ALREADY_EXISTS && !demo {
-            if let Ok(other) = FindWindowW(w!("TelegramReworked"), None) {
-                let _ = ShowWindow(other, SW_RESTORE);
-                let _ = SetForegroundWindow(other);
+            if let Ok(other) = FindWindowW(CLASS, None)
+                && !background
+            {
+                let mut process = 0;
+                GetWindowThreadProcessId(other, Some(&mut process));
+                let _ = AllowSetForegroundWindow(process);
+                let _ = PostMessageW(Some(other), if quit { WM_LEAVE } else { WM_SUMMON }, WPARAM(0), LPARAM(0));
+                if quit && let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
+                    WaitForSingleObject(process, 5000);
+                }
             }
             return Ok(());
         }
+        let settings = if demo { Default::default() } else { vault::Vault::load() };
+        // Nothing to wait for without an account.
+        if quit || (background && settings.account.is_none()) {
+            return Ok(());
+        }
+        let settings = settings.settings;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let icon = LoadIconW(Some(instance), windows::core::PCWSTR(1 as _)).unwrap_or_default();
+        let icon = win::icon();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -92,14 +121,17 @@ fn run() -> Result<()> {
             hIcon: icon,
             hIconSm: icon,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: w!("TelegramReworked"),
+            lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassExW(&class);
+        let island = WNDCLASSEXW { style: CS_HREDRAW, lpfnWndProc: Some(island_proc), hbrBackground: Default::default(), lpszClassName: pop::CLASS, ..class };
+        RegisterClassExW(&island);
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let dpi = GetDpiForSystem() as i32;
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
-            w!("TelegramReworked"),
+            CLASS,
             w!("Unofficial Telegram Reworked"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
@@ -126,10 +158,9 @@ fn run() -> Result<()> {
             }
         };
         let out = net::Out { tx, wake: Arc::new(wake) };
-        let settings = if demo { Default::default() } else { vault::Vault::load().settings };
         win::set_capture_blocked(hwnd, settings.on(Toggle::Capture) && !demo);
         let (cmd, thread) = net::spawn(out.clone());
-        let mut ui = Ui::new(hwnd, Gfx::new(hwnd)?, cmd.clone(), out, settings.clone(), demo);
+        let mut ui = Ui::new(hwnd, Gfx::new(hwnd, false)?, cmd.clone(), out, settings.clone(), demo);
         if demo {
             demo::start().into_iter().for_each(|e| ui.event(e));
             ui.act(Act::Chat(2));
@@ -140,9 +171,20 @@ fn run() -> Result<()> {
         APP.with(|a| *a.borrow_mut() = Some(App { ui, events, pending }));
         // Applies the custom frame before the first paint.
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-        match settings.place.filter(|_| settings.on(Toggle::Remember)) {
-            Some(p) => win::place(hwnd, p),
-            None => _ = ShowWindow(hwnd, SW_SHOWDEFAULT),
+        let place = settings.place.filter(|_| settings.on(Toggle::Remember));
+        if background && settings.get(Choice::Idle) == 0 {
+            // The window waits in its place until somebody opens it.
+            if let Some(p) = place {
+                win::place(hwnd, p, SW_HIDE);
+            }
+            with(|a| a.ui.hide());
+        } else if background {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        } else {
+            match place {
+                Some(p) => win::place(hwnd, p, if p[4] == 1 { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL }),
+                None => _ = ShowWindow(hwnd, SW_SHOWDEFAULT),
+            }
         }
         win::set_on_top(hwnd, settings.on(Toggle::OnTop));
 
@@ -150,14 +192,21 @@ fn run() -> Result<()> {
         loop {
             // Drawing blocks on vsync, so animations run at the monitor's rate and
             // everything else waits here without using any CPU.
-            if with(|a| a.ui.visible && (a.ui.dirty || a.ui.animating)) == Some(true) {
+            if with(|a| a.ui.moving() || a.ui.pop.as_ref().is_some_and(|p| p.moving())) == Some(true) {
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
                         return finish(cmd, thread);
                     }
                     dispatch(&m);
                 }
-                render();
+                if with(|a| a.ui.moving()) == Some(true) {
+                    render();
+                }
+                with(|a| {
+                    if a.ui.pop.as_ref().is_some_and(|p| p.moving()) {
+                        a.ui.draw_pop();
+                    }
+                });
             } else {
                 if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
                     return finish(cmd, thread);
@@ -168,25 +217,9 @@ fn run() -> Result<()> {
     }
 }
 
-/// Development builds report how even and how expensive the frames were.
-#[cfg(debug_assertions)]
-fn report() {
-    let times = with(|a| std::mem::take(&mut a.ui.g.times)).unwrap_or_default();
-    // Gaps above 100 ms are rests, not animation.
-    let mut gaps: Vec<f32> = times.iter().map(|t| t.0).filter(|t| *t < 100.0).collect();
-    let mut work: Vec<f32> = times.iter().map(|t| t.1).collect();
-    gaps.sort_by(f32::total_cmp);
-    work.sort_by(f32::total_cmp);
-    let at = |v: &[f32], p: f32| v.get((v.len() as f32 * p) as usize).copied().unwrap_or(0.0);
-    let line = |v: &[f32]| format!("median {:.2} p95 {:.2} p99 {:.2} max {:.2} ms", at(v, 0.5), at(v, 0.95), at(v, 0.99), at(v, 0.99999));
-    let slow: Vec<String> = times.iter().enumerate().filter(|(_, t)| t.1 > 6.0).map(|(i, t)| format!("#{i} {:.0}", t.1)).collect();
-    eprintln!("frames over 6 ms: {}", slow.join(", "));
-    eprintln!("{} frames, gap {}, drawing {}", times.len(), line(&gaps), line(&work));
-}
-
 fn finish(cmd: tokio::sync::mpsc::UnboundedSender<Cmd>, thread: std::thread::JoinHandle<()>) -> Result<()> {
     #[cfg(debug_assertions)]
-    report();
+    with(|a| a.ui.g.report("window"));
     let _ = cmd.send(Cmd::Quit);
     let _ = thread.join();
     APP.with(|a| a.borrow_mut().take());
@@ -211,8 +244,12 @@ fn render() {
         }
         match a.ui.draw() {
             Ok(true) => {}
-            // Covered by another window: finish animations instantly instead of spinning.
-            Ok(false) => (a.ui.animating, a.ui.dirty) = (false, false),
+            // Covered by another window: jump to the end of all animations instead of spinning.
+            Ok(false) => {
+                let motion = std::mem::replace(&mut a.ui.motion, Motion::Off);
+                let _ = a.ui.draw();
+                (a.ui.motion, a.ui.animating, a.ui.dirty) = (motion, false, false);
+            }
             // GPU reset or driver update: rebuild once, otherwise give up quietly.
             Err(_) => {
                 a.ui.release_gpu();
@@ -409,17 +446,90 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 return LRESULT(0);
             }
-            WM_CLOSE => {
+            WM_SUMMON => {
+                if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let _ = SetForegroundWindow(hwnd);
+                    return LRESULT(0);
+                }
+                if IsIconic(hwnd).as_bool() {
+                    // WM_SIZE does the rest.
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    // Draw before showing, so that nothing flashes.
+                    with(|a| {
+                        a.ui.set_visible(true);
+                        let _ = a.ui.g.resize();
+                    });
+                    render();
+                    // Its place was noted right before it was hidden.
+                    let full = with(|a| a.ui.settings.place.is_some_and(|p| p[4] == 1)) == Some(true);
+                    let _ = ShowWindow(hwnd, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
+                }
+                let _ = SetForegroundWindow(hwnd);
+                return LRESULT(0);
+            }
+            WM_TRAY => {
+                match lp.0 as u32 {
+                    WM_LBUTTONUP => _ = PostMessageW(Some(hwnd), WM_SUMMON, WPARAM(0), LPARAM(0)),
+                    WM_RBUTTONUP => match win::menu(hwnd, &[w!("Open"), w!("Quit")]) {
+                        1 => _ = PostMessageW(Some(hwnd), WM_SUMMON, WPARAM(0), LPARAM(0)),
+                        2 => _ = PostMessageW(Some(hwnd), WM_LEAVE, WPARAM(0), LPARAM(0)),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE if with(|a| a.ui.stays()) == Some(true) => {
+                with(|a| a.ui.closing());
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                with(|a| a.ui.hide());
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+                return LRESULT(0);
+            }
+            WM_CLOSE | WM_LEAVE => {
+                with(|a| a.ui.closing());
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            // Windows shuts down, or an installer needs the file.
+            WM_ENDSESSION if wp.0 != 0 => {
                 with(|a| a.ui.closing());
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                win::tray(hwnd, WM_TRAY, None);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
+            _ if msg == TASKBAR.get() => _ = with(|a| a.ui.renew_tray()),
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// The desktop island never gets the focus or any keys.
+extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TIMER => _ = with(|a| a.ui.pop_tick()),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let (x, y) = point(lp);
+                with(|a| {
+                    let s = a.ui.pop.as_ref().map_or(1.0, |p| p.g.scale);
+                    a.ui.pop_mouse(x as f32 / s, y as f32 / s, msg);
+                });
+            }
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                return LRESULT(1);
+            }
+            WM_PAINT => _ = ValidateRect(Some(hwnd), None),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
     }
 }

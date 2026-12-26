@@ -8,7 +8,7 @@ use grammers_client::{
     tl,
 };
 
-use crate::{image::Pixels, model::*, net::now};
+use crate::{image::Pixels, model::*, net::now, portal::TOO_MANY};
 
 fn chat(id: ChatId, kind: Kind, name: &str, preview: &str, ago: i64, unread: i32, status: &str) -> Chat {
     Chat {
@@ -25,6 +25,7 @@ fn chat(id: ChatId, kind: Kind, name: &str, preview: &str, ago: i64, unread: i32
         can_send: kind != Kind::Channel,
         status: status.into(),
         read_out: 104,
+        last: 0,
         photo: None,
     }
 }
@@ -116,6 +117,7 @@ pub fn reply(cmd: Cmd) -> Vec<Ev> {
         Cmd::LogOut => vec![Ev::NeedApi],
         Cmd::Start(_) => vec![Ev::NeedLogin],
         Cmd::Qr => vec![Ev::Qr("tg://login?token=ZGVtby1vbmx5LW5vdC1hLXJlYWwtdG9rZW4".into())],
+        Cmd::Setup(phone) if phone.ends_with("000") => vec![Ev::Error(format!("{TOO_MANY}. Telegram paused this for now, wait until tomorrow"))],
         Cmd::Setup(_) => vec![Ev::NeedSetupCode],
         Cmd::SetupCode(_) => vec![Ev::Key(1, String::new()), Ev::NeedCode],
         Cmd::Phone(_) => vec![Ev::NeedCode],

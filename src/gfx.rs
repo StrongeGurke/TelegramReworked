@@ -10,6 +10,7 @@ use windows::{
             Direct2D::{Common::*, *},
             Direct3D::*,
             Direct3D11::*,
+            DirectComposition::*,
             DirectWrite::*,
             Dxgi::{Common::*, *},
         },
@@ -98,6 +99,8 @@ struct Gpu {
     ready: HANDLE,
     brush: ID2D1SolidColorBrush,
     link: ID2D1SolidColorBrush,
+    /// Puts a see-through window's picture on the desktop.
+    _glass: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
 }
 
 impl Drop for Gpu {
@@ -108,6 +111,8 @@ impl Drop for Gpu {
 
 pub struct Gfx {
     hwnd: HWND,
+    /// Whatever is not drawn shows the desktop.
+    glass: bool,
     /// `None` while minimised: even an idle driver keeps threads ticking.
     gpu: Option<Gpu>,
     dw: IDWriteFactory,
@@ -131,7 +136,7 @@ pub struct Gfx {
 }
 
 impl Gpu {
-    fn new(hwnd: HWND) -> Result<Self> {
+    fn new(hwnd: HWND, glass: bool) -> Result<Self> {
         unsafe {
             let mut device = None;
             for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
@@ -144,33 +149,47 @@ impl Gpu {
             let device = device.ok_or_else(windows::core::Error::empty)?;
             let dxgi: IDXGIDevice3 = device.cast()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
+                // Resized before the first frame.
+                Width: 8,
+                Height: 8,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
-                Scaling: DXGI_SCALING_NONE,
+                Scaling: if glass { DXGI_SCALING_STRETCH } else { DXGI_SCALING_NONE },
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                AlphaMode: if glass { DXGI_ALPHA_MODE_PREMULTIPLIED } else { DXGI_ALPHA_MODE_IGNORE },
                 Flags: FLAGS.0 as u32,
                 ..Default::default()
             };
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+            let (swap, glass) = if glass {
+                let swap = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+                let screen: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+                let (target, visual) = (screen.CreateTargetForHwnd(hwnd, true)?, screen.CreateVisual()?);
+                visual.SetContent(&swap)?;
+                target.SetRoot(&visual)?;
+                screen.Commit()?;
+                (swap, Some((screen, target, visual)))
+            } else {
+                let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+                factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)?;
+                (swap, None)
+            };
             let paced: IDXGISwapChain2 = swap.cast()?;
             paced.SetMaximumFrameLatency(1)?;
             let ready = paced.GetFrameLatencyWaitableObject();
-            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)?;
             let ctx = D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let link = ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            Ok(Self { d3d: device, ctx, swap, ready, brush, link })
+            Ok(Self { d3d: device, ctx, swap, ready, brush, link, _glass: glass })
         }
     }
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND) -> Result<Self> {
+    pub fn new(hwnd: HWND, glass: bool) -> Result<Self> {
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let formats = formats(&dw)?;
         let mut g = Self {
@@ -179,6 +198,7 @@ impl Gfx {
             #[cfg(debug_assertions)]
             started: std::time::Instant::now(),
             hwnd,
+            glass,
             gpu: None,
             dw,
             formats,
@@ -209,14 +229,17 @@ impl Gfx {
             (self.w, self.h) = (pw as f32 / self.scale, ph as f32 / self.scale);
             let gpu = match &mut self.gpu {
                 Some(gpu) => gpu,
-                none => none.insert(Gpu::new(self.hwnd)?),
+                none => none.insert(Gpu::new(self.hwnd, self.glass)?),
             };
             gpu.ctx.SetTarget(None);
             gpu.swap.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, FLAGS)?;
             let surface: IDXGISurface = gpu.swap.GetBuffer(0)?;
             let dpi = self.scale * 96.0;
             let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: if self.glass { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE },
+                },
                 dpiX: dpi,
                 dpiY: dpi,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -241,7 +264,7 @@ impl Gfx {
                 self.started = std::time::Instant::now();
             }
             self.gpu().ctx.BeginDraw();
-            self.gpu().ctx.Clear(Some(&color(0xff000000)));
+            self.gpu().ctx.Clear(Some(&color(if self.glass { 0 } else { 0xff000000 })));
         }
     }
 
@@ -262,6 +285,19 @@ impl Gfx {
             }
             Ok(hr != DXGI_STATUS_OCCLUDED)
         }
+    }
+
+    /// Development builds tell how even and how expensive the frames were.
+    #[cfg(debug_assertions)]
+    pub fn report(&self, name: &str) {
+        // Gaps above 100 ms are rests, not animation.
+        let mut gaps: Vec<f32> = self.times.iter().map(|t| t.0).filter(|t| *t < 100.0).collect();
+        let mut work: Vec<f32> = self.times.iter().map(|t| t.1).collect();
+        gaps.sort_by(f32::total_cmp);
+        work.sort_by(f32::total_cmp);
+        let at = |v: &[f32], p: f32| v.get((v.len() as f32 * p) as usize).copied().unwrap_or(0.0);
+        let line = |v: &[f32]| format!("median {:.2} p95 {:.2} p99 {:.2} max {:.2} ms", at(v, 0.5), at(v, 0.95), at(v, 0.99), at(v, 0.99999));
+        eprintln!("{name}: {} frames, gap {}, drawing {}", self.times.len(), line(&gaps), line(&work));
     }
 
     /// Let go of the graphics card completely. Images and layouts must be gone by now.
@@ -357,6 +393,15 @@ impl Gfx {
         let r = r.inset(0.5);
         let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius - 0.5, radiusY: radius - 0.5 };
         unsafe { self.gpu().ctx.DrawRoundedRectangle(&rr, self.paint(c), 1.0, None) }
+    }
+
+    /// A soft shadow around `r`.
+    pub fn shadow(&self, r: Rect, radius: f32, size: f32) {
+        const STEPS: i32 = 12;
+        for i in (1..=STEPS).rev() {
+            let d = size * i as f32 / STEPS as f32;
+            self.fill(rect(r.x - d, r.y - d + 5.0, r.w + 2.0 * d, r.h + 2.0 * d), radius + d, 0x09000000);
+        }
     }
 
     pub fn clip(&self, r: Rect) {

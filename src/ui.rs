@@ -17,6 +17,8 @@ use crate::{
     model::*,
     motion::{Motion, Spring},
     net,
+    pop::Pop,
+    portal::TOO_MANY,
     vault::{Choice, Settings, Toggle, built_in_key, find_key},
     win,
 };
@@ -100,6 +102,9 @@ pub enum Act {
     ChangeApi,
     LeaveApi,
     Submit,
+    /// Pop up a sample message.
+    Example,
+    Quit,
 }
 
 /// A highlight colour with its matching bubble and small-print shades.
@@ -162,6 +167,8 @@ pub struct Open {
     pub target: f32,
     /// Fades the history in once it is there.
     pub shown: Spring,
+    /// When its history arrived.
+    pub born: Instant,
     pub reply: Option<i32>,
     pub editing: Option<i32>,
     pub typing: Option<Instant>,
@@ -180,6 +187,23 @@ pub struct Toast {
     pub button: Option<(String, Act)>,
     pub until: Option<Instant>,
     pub percent: Option<u8>,
+    /// How many messages of this chat it stands for.
+    pub count: u32,
+}
+
+/// An island: its size, what it shows, and what it showed before while the two blend.
+pub struct Face {
+    pub size: [Spring; 2],
+    pub now: Option<Toast>,
+    pub was: Option<Toast>,
+    pub blend: Spring,
+    pub at: Rect,
+}
+
+impl Default for Face {
+    fn default() -> Self {
+        Self { size: [Spring::rest(120.0), Spring::rest(30.0)], now: None, was: None, blend: Spring::rest(1.0), at: Rect::default() }
+    }
 }
 
 pub enum Picture {
@@ -251,6 +275,13 @@ pub struct Ui {
     /// Off while something fades out: it can no longer be clicked.
     pub live: bool,
     pub visible: bool,
+    /// Disconnected on purpose while nobody looks.
+    asleep: bool,
+    /// The icon near the clock is there, showing this many unread messages.
+    tray: Option<i32>,
+    chimed: Option<Instant>,
+    /// When the chat list first had something to show, and when the settings page was opened.
+    pub born: [Instant; 2],
     pub last_frame: Instant,
     pub dt: f32,
     pub eased: HashMap<(u8, i64), Spring>,
@@ -258,8 +289,11 @@ pub struct Ui {
     pub places: HashMap<ChatId, Spring>,
     /// What each area shows and how far it has faded in.
     pub views: [(i64, Spring); 3],
-    pub island: [Spring; 2],
-    pub island_text: f32,
+    pub island: Face,
+    /// The island on the desktop.
+    pub pop: Option<Pop>,
+    /// Which part of the settings page is being drawn, and where drawing was before it.
+    pub wave: (usize, Option<windows_numerics::Matrix3x2>),
 }
 
 impl Ui {
@@ -312,13 +346,18 @@ impl Ui {
             motion: Motion::Full,
             live: true,
             visible: true,
+            asleep: false,
+            tray: None,
+            chimed: None,
+            born: [Instant::now(); 2],
             last_frame: Instant::now(),
             dt: 0.0,
             eased: HashMap::new(),
             places: HashMap::new(),
             views: Default::default(),
-            island: [Spring::rest(120.0), Spring::rest(30.0)],
-            island_text: 1.0,
+            island: Face::default(),
+            pop: None,
+            wave: (0, None),
         };
         ui.edits[Field::Composer as usize].multiline = true;
         ui.edits[Field::Proxy as usize].set(&ui.settings.proxy.clone());
@@ -346,10 +385,53 @@ impl Ui {
         &ACCENTS[self.settings.get(Choice::Accent) as usize % ACCENTS.len()]
     }
 
+    /// Whether closing the window leaves the app running for new messages.
+    pub fn stays(&self) -> bool {
+        self.settings.get(Choice::Idle) == 0 && self.screen == Screen::Main && (!self.demo || cfg!(debug_assertions))
+    }
+
+    pub fn moving(&self) -> bool {
+        self.visible && (self.dirty || self.animating)
+    }
+
+    pub fn unread(&self) -> i32 {
+        self.chats.iter().filter(|c| !c.muted && !c.archived).map(|c| c.unread).sum()
+    }
+
+    /// No window any more, only the icon near the clock.
+    pub fn hide(&mut self) {
+        self.set_visible(false);
+        self.tray = Some(-1);
+        self.refresh_tray();
+        if !self.settings.on(Toggle::Told) {
+            self.settings.flip(Toggle::Told);
+            self.save_settings();
+            let mut t = Toast::info('\u{e8bd}', "New messages appear here", "To quit, right-click the icon near the clock");
+            t.over = "Still running".into();
+            t.button = Some(("Quit".into(), Act::Quit));
+            self.show_on_desktop(t, 10.0);
+        }
+    }
+
+    pub fn refresh_tray(&mut self) {
+        let n = self.unread();
+        if self.tray.is_some_and(|shown| shown != n) {
+            self.tray = Some(n);
+            let hint = if n > 0 { format!("Unofficial Telegram Reworked, {n} unread") } else { "Unofficial Telegram Reworked".into() };
+            win::tray(self.hwnd, crate::WM_TRAY, Some(&hint));
+        }
+    }
+
+    /// Explorer restarted and forgot the icon.
+    pub fn renew_tray(&mut self) {
+        self.tray = self.tray.map(|_| -1);
+        self.refresh_tray();
+    }
+
     /// The window is about to go away.
     pub fn closing(&mut self) {
         let place = win::placement(self.hwnd).filter(|_| self.settings.on(Toggle::Remember));
-        if !self.demo && place != self.settings.place {
+        if !self.demo && unsafe { IsWindowVisible(self.hwnd) }.as_bool() && place != self.settings.place {
             self.settings.place = place;
             self.save_settings();
         }
@@ -393,8 +475,11 @@ impl Ui {
         match ev {
             Ev::Link(l) => {
                 self.link = l;
-                if l == Link::Offline {
+                // A new connection knows nothing about the old one's status.
+                if l != Link::Online {
                     self.presence = None;
+                } else if self.screen == Screen::Main {
+                    self.focus_changed(self.focused);
                 }
             }
             // No key yet: the login sets one up on the way.
@@ -408,7 +493,13 @@ impl Ui {
             Ev::NeedLogin => {
                 self.reset_account();
                 self.go(Screen::Qr(String::new()));
-                self.send(Cmd::Qr);
+                if self.visible {
+                    self.send(Cmd::Qr);
+                } else {
+                    // Logged out from another device: no point in renewing codes nobody sees.
+                    self.asleep = true;
+                    self.send(Cmd::Sleep);
+                }
             }
             Ev::Qr(url) => {
                 if matches!(self.screen, Screen::Qr(_)) {
@@ -424,6 +515,12 @@ impl Ui {
                     self.go(Screen::Main);
                 }
                 self.focus_changed(self.focused);
+                if !self.visible && !self.asleep && self.settings.get(Choice::Idle) == 2 {
+                    // Minimised while it was still loading.
+                    self.asleep = true;
+                    self.send(Cmd::Sleep);
+                    return;
+                }
                 if let Some(o) = &self.open {
                     let chat = o.id;
                     self.send(Cmd::History { chat, before: 0 });
@@ -432,6 +529,9 @@ impl Ui {
             Ev::Chats { list, reset, more } => {
                 self.loading_chats = false;
                 self.more_chats = more;
+                if self.chats.is_empty() {
+                    self.born[0] = Instant::now();
+                }
                 if reset {
                     // Keep the open chat even if it is not on the first page.
                     let keep = self.open.as_ref().map(|o| o.id);
@@ -454,6 +554,9 @@ impl Ui {
                 let mut fresh: Vec<Row> = list.into_iter().rev().map(Row::new).collect();
                 if before == 0 {
                     // Fresh page: keep only messages still being sent.
+                    if o.rows.is_empty() {
+                        o.born = Instant::now();
+                    }
                     fresh.extend(o.rows.drain(..).filter(|r| r.msg.id < 0));
                     o.rows = fresh;
                 } else {
@@ -512,6 +615,14 @@ impl Ui {
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
                     c.unread = unread;
                 }
+                if unread == 0 {
+                    self.forget_toast(chat);
+                }
+            }
+            Ev::Muted { chat, on } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    c.muted = on;
+                }
             }
             Ev::ReadOut { chat, max } => {
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
@@ -528,15 +639,22 @@ impl Ui {
                     c.status = text;
                 }
             }
-            // Decoded after we were minimised: ask again later.
-            Ev::Image { key, .. } if !self.visible => _ = self.pictures.remove(&key),
             Ev::Image { key, pixels } => {
-                let picture = pixels.and_then(|p| {
-                    let bytes = p.data.len();
-                    self.g.upload(&p).ok().map(|image| Picture::Ready { image, bytes, used: self.frame })
-                });
-                self.pictures.insert(key, picture.unwrap_or(Picture::Failed));
-                self.evict();
+                let ready = |g: &Gfx, used| {
+                    let p = pixels.as_ref()?;
+                    Some(Picture::Ready { image: g.upload(p).ok()?, bytes: p.data.len(), used })
+                };
+                // Whoever stopped waiting, for example by being minimised, asks again later.
+                if let Some(p) = self.pictures.get_mut(&key) {
+                    *p = ready(&self.g, self.frame).unwrap_or(Picture::Failed);
+                    self.evict();
+                }
+                if let Some(pop) = &mut self.pop
+                    && let Some(p) = pop.pictures.get_mut(&key)
+                {
+                    *p = ready(&pop.g, 0).unwrap_or(Picture::Failed);
+                    pop.dirty = true;
+                }
             }
             Ev::Progress { name, percent } => {
                 let mut t = Toast::info('\u{e896}', "Downloading", &name);
@@ -559,6 +677,14 @@ impl Ui {
             Ev::Info(text) => self.show(Toast::info('\u{e946}', "", &text)),
             Ev::Error(text) => {
                 self.busy = false;
+                if text.starts_with(TOO_MANY) {
+                    // Every further try can make the pause longer, so remember it.
+                    self.settings.paused = net::now() + 24 * 3600;
+                    self.save_settings();
+                    if self.screen == Screen::Phone {
+                        return;
+                    }
+                }
                 if matches!(self.screen, Screen::Main | Screen::Loading | Screen::Qr(_)) {
                     self.show(Toast::info('\u{e7ba}', "Something went wrong", &text));
                 } else {
@@ -568,6 +694,18 @@ impl Ui {
             Ev::Picked(path) => self.send_file(path),
         }
         self.schedule();
+        self.refresh_tray();
+    }
+
+    /// The messages were read, here or on another device.
+    fn forget_toast(&mut self, id: ChatId) {
+        let about = |t: &Toast| t.chat.as_ref().is_some_and(|c| c.id == id);
+        if self.toast.as_ref().is_some_and(about) {
+            self.toast = None;
+        }
+        if let Some(p) = self.pop.as_mut().filter(|p| about(&p.toast)) {
+            p.leave();
+        }
     }
 
     fn find(&mut self, chat: ChatId, id: i32) -> Option<&mut Row> {
@@ -579,40 +717,72 @@ impl Ui {
         let seen = self.focused && self.visible && !self.show_settings && self.open.as_ref().is_some_and(|o| o.id == id && o.target < 60.0);
         match self.chats.iter_mut().find(|c| c.id == id) {
             Some(c) => {
-                (c.date, c.preview) = (fresh.date, fresh.preview);
-                if msg.out {
-                    c.unread = 0;
-                } else {
-                    c.unread += 1;
+                (c.muted, c.archived) = (fresh.muted, fresh.archived);
+                // After a reconnect the list may already include this message.
+                if msg.id > c.last {
+                    (c.date, c.preview, c.last) = (fresh.date, fresh.preview, msg.id);
+                    c.unread = if msg.out { 0 } else { c.unread + 1 };
                 }
             }
-            None => self.chats.push(Chat { unread: !msg.out as i32, ..fresh }),
+            None => self.chats.push(Chat { unread: if msg.out { 0 } else { fresh.unread.max(1) }, ..fresh }),
         }
         self.sort_chats();
-        let chat = self.chat(id).cloned();
+        // Caught up after a reconnect, but read on another device in the meantime.
+        let read = self.chat(id).is_some_and(|c| c.unread == 0);
+        let chat = self.chat(id).filter(|_| !read).cloned();
         if let Some(o) = self.open.as_mut().filter(|o| o.id == id) {
             o.typing = None;
             if !o.rows.iter().any(|r| r.msg.id == msg.id) {
                 o.rows.push(Row::arriving(msg.clone()));
             }
         }
-        // A pending question keeps the island; the unread badge is enough.
-        let asking = self.toast.as_ref().is_some_and(|t| t.chat.is_none() && t.button.is_some());
         if seen {
             self.mark_read();
-        } else if let Some(chat) = chat.filter(|c| self.settings.on(Toggle::Popups) && !asking && !c.muted && !c.archived && !msg.out && !msg.service) {
-            if self.settings.on(Toggle::Sound) {
-                win::chime();
-            }
-            let body = if self.settings.on(Toggle::Previews) { chat.preview.clone() } else { "Tap to read".into() };
-            self.show(Toast {
-                over: "New message".into(),
-                title: chat.name.clone(),
-                body,
-                button: Some(("Open".into(), Act::Chat(id))),
-                chat: Some(chat),
-                ..Toast::info(' ', "", "")
-            });
+        } else if let Some(chat) = chat.filter(|c| self.worth_showing(c) && !msg.out && !msg.service) {
+            self.announce(chat, msg.silent);
+        }
+    }
+
+    fn worth_showing(&self, c: &Chat) -> bool {
+        let who = match self.settings.get(Choice::Who) {
+            0 => true,
+            1 => c.kind != Kind::Channel,
+            _ => matches!(c.kind, Kind::User | Kind::Saved),
+        };
+        who && self.settings.on(Toggle::Popups) && !c.muted && !c.archived
+    }
+
+    /// In the window while that is in front, otherwise at the top of the desktop.
+    fn announce(&mut self, chat: Chat, silent: bool) {
+        let front = self.focused && self.visible;
+        if !front && self.settings.on(Toggle::Quiet) && !self.demo && win::do_not_disturb() {
+            return;
+        }
+        // One sound is enough when several messages arrive at once.
+        if self.settings.on(Toggle::Sound) && !silent && self.chimed.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.chimed = Some(Instant::now());
+            win::chime();
+        }
+        let desktop = !front && self.settings.on(Toggle::Desktop);
+        let shown = if desktop { self.pop.as_ref().filter(|p| !p.leaving).map(|p| &p.toast) } else { self.toast.as_ref() };
+        let count = 1 + shown.filter(|t| t.chat.as_ref().is_some_and(|c| c.id == chat.id)).map_or(0, |t| t.count);
+        let secs = [4.0, 6.0, 10.0, 20.0][self.settings.get(Choice::Stay) as usize];
+        let t = Toast {
+            over: if count > 1 { format!("{count} new messages") } else { "New message".into() },
+            title: chat.name.clone(),
+            body: if self.settings.on(Toggle::Previews) { chat.preview.clone() } else { String::new() },
+            button: Some(("Open".into(), Act::Chat(chat.id))),
+            chat: Some(chat),
+            until: Some(Instant::now() + Duration::from_secs_f32(secs)),
+            count,
+            ..Toast::info(' ', "", "")
+        };
+        // A pending question keeps the window's island; the unread badge is enough.
+        let asking = self.toast.as_ref().is_some_and(|t| t.chat.is_none() && t.button.is_some());
+        if desktop {
+            self.show_on_desktop(t, secs);
+        } else if self.visible && !asking {
+            self.show(t);
         }
     }
 
@@ -638,6 +808,9 @@ impl Ui {
         self.found = None;
         self.devices = None;
         self.show_settings = false;
+        if let Some(p) = &mut self.pop {
+            p.leave();
+        }
         self.drafts.clear();
         self.pictures.clear();
         self.menu = None;
@@ -665,7 +838,6 @@ impl Ui {
 
     pub fn show(&mut self, t: Toast) {
         self.toast = Some(t);
-        self.island_text = 0.0;
         self.schedule();
     }
 
@@ -686,9 +858,15 @@ impl Ui {
 
     pub fn timer(&mut self) {
         let now = Instant::now();
-        if self.toast.as_ref().is_some_and(|t| t.until.is_some_and(|u| u <= now)) {
-            self.toast = None;
-            self.island_text = 0.0;
+        if let Some(t) = &mut self.toast
+            && t.until.is_some_and(|u| u <= now)
+        {
+            if self.island.at.has(self.mouse.0, self.mouse.1) {
+                // Still being read.
+                t.until = Some(now + Duration::from_secs(1));
+            } else {
+                self.toast = None;
+            }
         }
         if let Some(o) = &mut self.open
             && o.typing.is_some_and(|t| t <= now)
@@ -767,11 +945,13 @@ impl Ui {
                 }
             }
             Act::Tab(i) => {
+                self.born[1] = Instant::now();
                 self.tab = i;
                 self.pane_scroll = Default::default();
             }
             Act::Settings => {
                 self.show_settings = !self.show_settings;
+                self.born[1] = Instant::now();
                 self.pane_scroll = Default::default();
                 self.devices = None;
                 let proxy = self.settings.proxy.clone();
@@ -884,10 +1064,17 @@ impl Ui {
                     win::open_url(&ad.url);
                 }
             }
-            Act::CloseIsland => {
-                self.toast = None;
-                self.island_text = 0.0;
+            Act::CloseIsland => self.toast = None,
+            Act::Example => {
+                let mut t = Toast::info('\u{e8bd}', "This is how messages arrive", "Change it any time in the settings");
+                t.over = "New message".into();
+                let secs = [4.0, 6.0, 10.0, 20.0][self.settings.get(Choice::Stay) as usize];
+                if self.settings.on(Toggle::Sound) {
+                    win::chime();
+                }
+                if self.settings.on(Toggle::Desktop) { self.show_on_desktop(t, secs) } else { self.show(t) }
             }
+            Act::Quit => _ = unsafe { PostMessageW(Some(self.hwnd), crate::WM_LEAVE, WPARAM(0), LPARAM(0)) },
             Act::ShowFile(path) => {
                 self.toast = None;
                 std::thread::spawn(move || win::reveal(&path));
@@ -900,8 +1087,13 @@ impl Ui {
                 self.settings.flip(t);
                 let on = self.settings.on(t);
                 match t {
-                    Toggle::Capture => win::set_capture_blocked(self.hwnd, on && !self.demo),
+                    Toggle::Capture => {
+                        for hwnd in [Some(self.hwnd), self.pop.as_ref().map(|p| p.hwnd)].into_iter().flatten() {
+                            win::set_capture_blocked(hwnd, on && !self.demo);
+                        }
+                    }
                     Toggle::OnTop => win::set_on_top(self.hwnd, on),
+                    Toggle::Autostart if !self.demo => win::set_autostart(on),
                     Toggle::Sound if on => win::chime(),
                     Toggle::Remember if !on => self.settings.place = None,
                     _ => {}
@@ -996,6 +1188,7 @@ impl Ui {
             scroll: Spring::default(),
             target: 0.0,
             shown: Spring::default(),
+            born: Instant::now(),
             reply: None,
             editing: None,
             typing: None,
@@ -1232,12 +1425,17 @@ impl Ui {
     pub fn focus_changed(&mut self, on: bool) {
         self.focused = on;
         self.dirty = true;
+        // The menu near the clock needs the hidden window in front. That is not being online.
+        let on = on && self.visible;
         if self.screen == Screen::Main && self.link == Link::Online && self.presence != Some(on) {
             self.presence = Some(on);
             self.send(Cmd::Presence(on));
         }
         if on {
             self.mark_read();
+            if let Some(p) = &mut self.pop {
+                p.leave();
+            }
         }
     }
 
@@ -1247,27 +1445,39 @@ impl Ui {
             return;
         }
         self.visible = on;
-        // Stay connected while a login code or password is being looked up.
-        let sleep = self.settings.on(Toggle::Sleep) && matches!(self.screen, Screen::Main | Screen::Qr(_));
         if on {
             self.dirty = true;
             self.last_frame = Instant::now();
-            if sleep {
+            if self.tray.take().is_some() {
+                win::tray(self.hwnd, crate::WM_TRAY, None);
+            }
+            if std::mem::take(&mut self.asleep) {
                 self.send(Cmd::Wake);
             }
+            // Windows may have activated it before showing it.
+            self.focus_changed(self.focused);
         } else {
-            if sleep {
+            self.focused = false;
+            // Stay connected while a login code or password is being looked up.
+            self.asleep = match self.screen {
+                Screen::Main => self.settings.get(Choice::Idle) == 2,
+                Screen::Qr(_) => true,
+                _ => false,
+            };
+            if self.asleep {
                 self.send(Cmd::Sleep);
-                self.toast = None;
-                self.schedule();
             }
+            if self.toast.as_ref().is_some_and(|t| t.percent.is_none()) {
+                self.toast = None;
+            }
+            self.schedule();
             self.release_gpu();
         }
     }
 
     pub fn resumed(&mut self) {
         // After standby the old socket is dead; start clean instead of waiting for a timeout.
-        if self.visible {
+        if !self.asleep && matches!(self.screen, Screen::Main | Screen::Qr(_)) {
             self.send(Cmd::Sleep);
             self.send(Cmd::Wake);
         }
@@ -1455,7 +1665,17 @@ impl Toast {
             button: None,
             until: Some(Instant::now() + Duration::from_secs(6)),
             percent: None,
+            count: 0,
         }
+    }
+
+    pub fn lines(&self) -> usize {
+        [&self.over, &self.title, &self.body].iter().filter(|s| !s.is_empty()).count()
+    }
+
+    /// Only details such as the progress differ.
+    pub fn same(&self, other: &Self) -> bool {
+        (self.icon, &self.over, &self.title, &self.body) == (other.icon, &other.over, &other.title, &other.body)
     }
 }
 
