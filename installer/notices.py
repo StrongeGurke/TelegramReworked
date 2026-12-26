@@ -26,7 +26,7 @@ while todo:
 seen.discard(meta["resolve"]["root"])
 
 texts = collections.defaultdict(list)
-for id in sorted(seen, key=lambda i: packages[i]["name"]):
+for id in sorted(seen, key=lambda i: (packages[i]["name"], packages[i]["version"])):
     p = packages[id]
     folder = pathlib.Path(p["manifest_path"]).parent
     files = [f for f in sorted(folder.iterdir()) if f.is_file() and re.match(r"(?i)(licen[cs]e|copying|notice|unlicense)", f.name)]

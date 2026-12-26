@@ -349,6 +349,7 @@ impl App {
                 Ok(Ok(Some(r))) => app.tell(Ev::Release(Box::new(r))),
                 Ok(Ok(None)) if asked => app.tell(Ev::UpToDate),
                 Ok(Err(why)) if asked => app.tell(Ev::Error(why)),
+                Ok(Err(_)) => app.tell(Ev::CheckLater),
                 _ => {}
             }
         });

@@ -457,6 +457,8 @@ pub enum Ev {
     Release(Box<crate::update::Release>),
     /// Nothing newer.
     UpToDate,
+    /// GitHub could not be reached, perhaps because the PC has only just started.
+    CheckLater,
     // Login steps
     NeedApi,
     NeedSetupCode,

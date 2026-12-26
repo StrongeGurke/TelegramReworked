@@ -11,6 +11,11 @@ They were built by the public workflow in this repository. You can check that yo
 gh attestation verify TelegramReworked-Setup.exe --repo StrongeGurke/TelegramReworked
 ```
 
+**New in 0.5.1**
+- After an update the app says so and links to what is new.
+- If GitHub cannot be reached, for example right after Windows started, the app looks for
+  a new version again after half an hour instead of twelve hours.
+
 **New in 0.5.0**
 - **Several accounts.** Click your picture at the top left. All of them can receive messages.
 - **Secret chats**, end-to-end encrypted, with timers and a key picture to compare. New and not

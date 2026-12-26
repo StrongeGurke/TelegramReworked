@@ -568,11 +568,6 @@ impl Ui {
         if ui.settings.on(Toggle::Updates) && !demo {
             ui.check_at = Some(Instant::now() + Duration::from_secs(8));
         }
-        if ui.settings.seen == env!("CARGO_PKG_VERSION") {
-            // The user was told about this version, and here it is.
-            ui.settings.seen.clear();
-            ui.toast = Some(Toast::info('\u{e73e}', "Updated", concat!("This is version ", env!("CARGO_PKG_VERSION"))));
-        }
         ui.apply_look();
         ui
     }
@@ -734,6 +729,11 @@ impl Ui {
                 }
             }
             Ev::Release(r) => self.announce_update(*r),
+            Ev::CheckLater if self.settings.on(Toggle::Updates) => {
+                self.check_at = Some(Instant::now() + Duration::from_secs(1800));
+                self.schedule();
+            }
+            Ev::CheckLater => {}
             Ev::UpToDate => self.show(Toast::info('\u{e73e}', "Up to date", concat!("Version ", env!("CARGO_PKG_VERSION"), " is the newest one"))),
             // No key yet: the login sets one up on the way.
             Ev::NeedApi if self.settings.key().is_none() => self.go(Screen::Phone),
@@ -769,6 +769,7 @@ impl Ui {
                 }
                 if !self.aside {
                     self.focus_changed(self.focused);
+                    self.welcome_update();
                 }
                 if !self.visible && !self.asleep && self.settings.get(Choice::Idle) == 2 {
                     // Minimised while it was still loading.
@@ -1309,6 +1310,20 @@ impl Ui {
             self.settings.seen = version;
             self.save_settings();
         }
+    }
+
+    /// The user was told about a new version, and here it is.
+    fn welcome_update(&mut self) {
+        if self.settings.seen != env!("CARGO_PKG_VERSION") || !self.visible {
+            return;
+        }
+        self.settings.seen.clear();
+        self.save_settings();
+        let mut t = Toast::info('\u{e73e}', "Updated", concat!("This is version ", env!("CARGO_PKG_VERSION")));
+        let news = format!("https://github.com/{}/releases/tag/v{}", update::PROJECT, env!("CARGO_PKG_VERSION"));
+        t.button = Some(("What is new".into(), Act::Link { url: news, ask: false }));
+        t.until = Some(Instant::now() + Duration::from_secs(20));
+        self.show(t);
     }
 
     pub fn close_sheet(&mut self) {
