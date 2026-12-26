@@ -27,8 +27,11 @@ Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.1.0:
 
 | | CPU | Memory (private) | Connections |
 | --- | --- | --- | --- |
-| Window open, idle | under 0.1 % of one core | ~75 MB, mostly the graphics driver | 1 |
-| Minimised | **0 cycles in every thread** | ~11 MB | **0** |
+| Window open, idle | 0.05 to 0.2 % of one core, **0 frames drawn** | ~75 MB, mostly the graphics driver | 1 |
+| Minimised | **0.00 %** | ~11 MB | **0** |
+
+What is left while idle comes from the graphics driver and from Windows messages sent to
+every window, not from this app doing work.
 
 - No tray icon, no autostart, no updater, no telemetry, no crash reports.
 - Closing the window ends the program.
