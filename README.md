@@ -1,0 +1,110 @@
+# TelegramReworked
+
+An **unofficial** Telegram client for Windows 11, written from scratch in Rust.
+Pure black for OLED screens, one small executable, and nothing running in the background.
+
+![Chat window with a message popup](docs/screenshot.png)
+
+> This is an independent app that uses the [Telegram API](https://core.telegram.org/api)
+> and is part of the Telegram ecosystem. It is not made or endorsed by Telegram.
+
+## Install
+
+1. Download **`TelegramReworked-Setup.exe`** from the
+   [latest release](../../releases/latest) and run it. No admin rights needed.
+   It is not code-signed, so SmartScreen may ask: *More info → Run anyway*.
+2. Get your own free API key: sign in at [my.telegram.org](https://my.telegram.org/apps),
+   open **API development tools**, create an app, and copy the *API ID* and *API hash*.
+3. Enter both in the app, then scan the QR code with your phone
+   (*Settings → Devices → Link Desktop Device*).
+
+Why your own key? Telegram's terms require every client to have one, and a key published
+in an open repository gets blocked for everyone.
+
+## Quiet by design
+
+Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.1.0:
+
+| | CPU | Memory (private) | Connections |
+| --- | --- | --- | --- |
+| Window open, idle | under 0.1 % of one core | ~75 MB, mostly the graphics driver | 1 |
+| Minimised | **0 cycles in every thread** | ~11 MB | **0** |
+
+- No tray icon, no autostart, no updater, no telemetry, no crash reports.
+- Closing the window ends the program.
+- Minimised means disconnected, so **you get no notifications while minimised**.
+  You can turn this off in the settings.
+
+## Private by design
+
+- **One file on disk.** The login key and settings sit in
+  `%APPDATA%\TelegramReworked\vault.bin`, encrypted with your Windows account (DPAPI).
+  Chats, pictures and drafts are never written to disk.
+- **Hidden from screen capture.** Screenshots, recordings and Windows Recall see a black
+  window. This is a setting.
+- **SOCKS5 proxy**, for example Tor. If the proxy is down, the app stays offline and
+  does not fall back to a direct connection.
+- **Location and camera data are removed** from JPEG and PNG photos before sending.
+- **No link previews** are requested for messages you send.
+- **Copied messages stay out** of clipboard history and cloud clipboard.
+- **Downloads are marked** as coming from the internet and are never opened for you.
+- **Links with a hidden target** show where they really go before opening.
+- **Lock down account privacy** hides your number, last seen, birthday and the link on
+  forwarded messages from everyone, and limits photo, bio, calls and group invites to
+  contacts. It changes your account, so it applies to all your devices. Telegram also
+  stops showing you other people's last seen.
+
+![Settings](docs/settings.png)
+
+### What it cannot do for you
+
+- Telegram's normal cloud chats are **not** end-to-end encrypted. Telegram can read them,
+  whichever client you use.
+- DPAPI protects against someone copying your disk, not against malware running under
+  your own Windows account.
+- Other people still see when you read messages, type or are online. Telegram's terms
+  do not allow clients to hide that.
+
+## What is missing
+
+No secret chats, calls, voice message playback, animated stickers, polls or screen reader
+support yet. Self-destructing media must be opened on your phone. Channels show Telegram's
+official sponsored messages as plain text, because Telegram's
+[API terms](https://core.telegram.org/api/terms) require it. Nothing is loaded from the
+advertiser unless you click.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `Enter` / `Shift+Enter` | Send / new line |
+| `↑` in an empty field | Edit your last message |
+| `Ctrl+F` | Search (`Enter` also searches Telegram) |
+| `Alt+↑` / `Alt+↓` | Previous / next chat |
+| `Esc` | Cancel, close, go back |
+| Right click | Reply, react, copy, save, edit, delete |
+
+## Build
+
+You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
+```
+cargo build --release
+target\release\TelegramReworked.exe --demo
+```
+
+`--demo` shows the whole interface with invented data and never touches the network.
+
+| File | Job |
+| --- | --- |
+| `main.rs` | Window, message loop |
+| `ui.rs`, `view.rs`, `edit.rs` | State and input, drawing, text fields |
+| `gfx.rs`, `image.rs` | Direct2D, safe picture decoding |
+| `net.rs` | Everything that talks to Telegram, on [grammers](https://codeberg.org/Lonami/grammers) |
+| `vault.rs`, `files.rs`, `win.rs` | Encrypted storage, file safety, Windows helpers |
+
+[Notes on Telegram Desktop](docs/ANALYSIS.md) explain the design choices.
+
+## License
+
+[MIT](LICENSE)

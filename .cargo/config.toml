@@ -1,0 +1,4 @@
+# No Visual C++ redistributable needed: link the C runtime statically and
+# enable Control Flow Guard.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes"]

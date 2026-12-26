@@ -1,0 +1,1380 @@
+//! UI state and input. Drawing lives in `view.rs`.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use grammers_client::{media::ChatPhoto, tl};
+use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::{Foundation::*, Graphics::DirectWrite::IDWriteTextLayout, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*};
+
+use crate::{
+    demo,
+    edit::Edit,
+    gfx::{self, Gfx, Image, Rect},
+    model::*,
+    net,
+    vault::Settings,
+    win,
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Field {
+    Search,
+    Composer,
+    /// Login fields: API id / phone / code / password, API hash, proxy.
+    First,
+    Second,
+    Proxy,
+}
+
+pub const FIELDS: usize = 5;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Screen {
+    Api,
+    Loading,
+    Qr(String),
+    Phone,
+    Code,
+    Password(String),
+    Main,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Toggle {
+    Capture,
+    Sleep,
+    Photos,
+    Previews,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    /// Swallows clicks so they do not reach what is underneath.
+    Block,
+    Minimize,
+    Maximize,
+    Close,
+    Focus(Field),
+    Chat(ChatId),
+    Back,
+    Settings,
+    Send,
+    Attach,
+    CancelReply,
+    ToBottom,
+    Msg(i32),
+    Link {
+        url: String,
+        ask: bool,
+    },
+    Reveal(i32),
+    Load(i32),
+    Save(i32),
+    View(i32),
+    CloseView,
+    Jump(i32),
+    Reply(i32),
+    Copy(i32),
+    Edit(i32),
+    AskDelete(i32),
+    Delete(i32),
+    React(i32, &'static str),
+    CloseMenu,
+    Ad,
+    OpenAd,
+    CloseIsland,
+    ShowFile(PathBuf),
+    SendFile(PathBuf),
+    Toggle(Toggle),
+    ApplyProxy,
+    AskLockDown,
+    LockDown,
+    Devices,
+    EndDevice(i64),
+    AskLogOut,
+    LogOut,
+    UseQr,
+    UsePhone,
+    ChangeApi,
+    Submit,
+}
+
+/// One message in the open chat plus its cached layout.
+pub struct Row {
+    pub msg: Msg,
+    pub lay: Option<Lay>,
+    pub failed: bool,
+    pub revealed: bool,
+    pub born: Instant,
+}
+
+impl Row {
+    pub fn new(msg: Msg) -> Self {
+        Self { msg, lay: None, failed: false, revealed: false, born: Instant::now() - Duration::from_secs(9) }
+    }
+}
+
+pub struct Lay {
+    pub for_width: f32,
+    pub h: f32,
+    pub bubble: Rect,
+    pub text: Option<(IDWriteTextLayout, f32)>,
+    pub web: Option<(IDWriteTextLayout, f32, f32)>,
+    pub media: Rect,
+    pub links: Vec<(Rect, Act)>,
+    pub spoilers: Vec<Rect>,
+    pub quote: Option<(String, String)>,
+    pub footer: String,
+}
+
+pub struct Open {
+    pub id: ChatId,
+    pub rows: Vec<Row>,
+    pub more: bool,
+    pub loading: bool,
+    /// Distance from the newest message, so new history never shifts the view.
+    pub scroll: f32,
+    pub target: f32,
+    pub reply: Option<i32>,
+    pub editing: Option<i32>,
+    pub typing: Option<Instant>,
+    pub ad: Option<Sponsored>,
+    pub ad_seen: bool,
+}
+
+/// What the island is currently saying.
+#[derive(Clone)]
+pub struct Toast {
+    pub chat: Option<Chat>,
+    pub icon: char,
+    pub over: String,
+    pub title: String,
+    pub body: String,
+    pub button: Option<(String, Act)>,
+    pub until: Option<Instant>,
+    pub percent: Option<u8>,
+}
+
+pub enum Picture {
+    Loading,
+    Failed,
+    Ready { image: Image, bytes: usize, used: u32 },
+}
+
+pub struct Menu {
+    pub id: i32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Slightly under-damped spring: fast, with a hint of overshoot.
+#[derive(Clone, Copy, Default)]
+pub struct Spring {
+    pub at: f32,
+    v: f32,
+}
+
+impl Spring {
+    pub fn step(&mut self, to: f32, dt: f32) -> bool {
+        // Sub-steps keep the integration stable on slow frames.
+        for _ in 0..4 {
+            let dt = dt / 4.0;
+            self.v += ((to - self.at) * 420.0 - self.v * 33.0) * dt;
+            self.at += self.v * dt;
+        }
+        if (to - self.at).abs() < 0.1 && self.v.abs() < 1.0 {
+            *self = Self { at: to, v: 0.0 };
+        }
+        self.at != to
+    }
+}
+
+pub struct Ui {
+    pub hwnd: HWND,
+    pub g: Gfx,
+    pub cmd: UnboundedSender<Cmd>,
+    pub out: net::Out,
+    pub demo: bool,
+    pub settings: Settings,
+    pub screen: Screen,
+    pub busy: bool,
+    pub link: Link,
+    pub me: String,
+    pub chats: Vec<Chat>,
+    pub more_chats: bool,
+    pub loading_chats: bool,
+    pub found: Option<Vec<Chat>>,
+    pub open: Option<Open>,
+    pub show_settings: bool,
+    pub devices: Option<Vec<Device>>,
+    pub drafts: HashMap<ChatId, String>,
+    pub edits: [Edit; FIELDS],
+    pub focus: Option<Field>,
+    pub toast: Option<Toast>,
+    pub menu: Option<Menu>,
+    /// Photo shown full-window.
+    pub viewer: Option<i32>,
+    pub pictures: HashMap<u64, Picture>,
+    pub frame: u32,
+    // Input
+    pub hits: Vec<(Rect, Act)>,
+    pub mouse: (f32, f32),
+    pub hover: Option<Act>,
+    pressed: Option<Act>,
+    dragging: Option<Field>,
+    /// Caret position for the IME window.
+    pub caret: (f32, f32),
+    pub focused: bool,
+    pub list_scroll: (f32, f32),
+    pub pane_scroll: (f32, f32),
+    pub pane_max: f32,
+    last_typing: Option<Instant>,
+    presence: Option<bool>,
+    next_tmp: i32,
+    // Animation
+    pub dirty: bool,
+    pub animating: bool,
+    pub motion: bool,
+    pub visible: bool,
+    pub last_frame: Instant,
+    pub dt: f32,
+    pub eased: HashMap<(u8, i64), f32>,
+    pub island: [Spring; 2],
+    pub island_text: f32,
+}
+
+impl Ui {
+    pub fn new(hwnd: HWND, g: Gfx, cmd: UnboundedSender<Cmd>, out: net::Out, settings: Settings, demo: bool) -> Self {
+        let mut ui = Self {
+            hwnd,
+            g,
+            cmd,
+            out,
+            demo,
+            settings,
+            screen: Screen::Loading,
+            busy: false,
+            link: Link::Offline,
+            me: String::new(),
+            chats: Vec::new(),
+            more_chats: false,
+            loading_chats: false,
+            found: None,
+            open: None,
+            show_settings: false,
+            devices: None,
+            drafts: HashMap::new(),
+            edits: Default::default(),
+            focus: None,
+            toast: None,
+            menu: None,
+            viewer: None,
+            pictures: HashMap::new(),
+            frame: 0,
+            hits: Vec::new(),
+            mouse: (-1.0, -1.0),
+            hover: None,
+            pressed: None,
+            dragging: None,
+            caret: (0.0, 0.0),
+            focused: true,
+            list_scroll: (0.0, 0.0),
+            pane_scroll: (0.0, 0.0),
+            pane_max: 0.0,
+            last_typing: None,
+            presence: None,
+            next_tmp: -1,
+            dirty: true,
+            animating: false,
+            motion: win::animations_enabled(),
+            visible: true,
+            last_frame: Instant::now(),
+            dt: 0.0,
+            eased: HashMap::new(),
+            island: [Spring { at: 120.0, v: 0.0 }, Spring { at: 30.0, v: 0.0 }],
+            island_text: 1.0,
+        };
+        ui.edits[Field::Composer as usize].multiline = true;
+        ui.edits[Field::Proxy as usize].set(&ui.settings.proxy.clone());
+        ui
+    }
+
+    pub fn send(&mut self, cmd: Cmd) {
+        if self.demo {
+            for ev in demo::reply(cmd) {
+                self.event(ev);
+            }
+        } else {
+            let _ = self.cmd.send(cmd);
+        }
+    }
+
+    pub fn edit(&mut self, f: Field) -> &mut Edit {
+        &mut self.edits[f as usize]
+    }
+
+    pub fn chat(&self, id: ChatId) -> Option<&Chat> {
+        self.chats.iter().find(|c| c.id == id)
+    }
+
+    pub fn open_chat(&self) -> Option<&Chat> {
+        self.chat(self.open.as_ref()?.id)
+    }
+
+    fn row(&self, id: i32) -> Option<&Row> {
+        self.open.as_ref()?.rows.iter().find(|r| r.msg.id == id)
+    }
+
+    // -------------------------------------------------------- events
+
+    pub fn event(&mut self, ev: Ev) {
+        self.dirty = true;
+        match ev {
+            Ev::Link(l) => {
+                self.link = l;
+                if l == Link::Offline {
+                    self.presence = None;
+                }
+            }
+            Ev::NeedApi => self.go(Screen::Api),
+            Ev::NeedLogin => {
+                self.reset_account();
+                self.go(Screen::Qr(String::new()));
+                self.send(Cmd::Qr);
+            }
+            Ev::Qr(url) => {
+                if matches!(self.screen, Screen::Qr(_)) {
+                    self.screen = Screen::Qr(url);
+                }
+            }
+            Ev::NeedCode => self.go(Screen::Code),
+            Ev::NeedPassword(hint) => self.go(Screen::Password(hint)),
+            Ev::Ready { name } => {
+                self.me = name;
+                if self.screen != Screen::Main {
+                    self.go(Screen::Main);
+                }
+                self.focus_changed(self.focused);
+                if let Some(o) = &self.open {
+                    let chat = o.id;
+                    self.send(Cmd::History { chat, before: 0 });
+                }
+            }
+            Ev::Chats { list, reset, more } => {
+                self.loading_chats = false;
+                self.more_chats = more;
+                if reset {
+                    // Keep the open chat even if it is not on the first page.
+                    let keep = self.open.as_ref().map(|o| o.id);
+                    self.chats.retain(|c| Some(c.id) == keep);
+                }
+                for c in list {
+                    match self.chats.iter_mut().find(|x| x.id == c.id) {
+                        Some(old) => *old = c,
+                        None => self.chats.push(c),
+                    }
+                }
+                self.sort_chats();
+                self.mark_read();
+            }
+            Ev::Found(list) => self.found = Some(list),
+            Ev::History { chat, before, list, more } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.id == chat) else { return };
+                o.loading = false;
+                o.more = more;
+                let mut fresh: Vec<Row> = list.into_iter().rev().map(Row::new).collect();
+                if before == 0 {
+                    // Fresh page: keep only messages still being sent.
+                    fresh.extend(o.rows.drain(..).filter(|r| r.msg.id < 0));
+                    o.rows = fresh;
+                } else {
+                    fresh.retain(|r| r.msg.id < before);
+                    o.rows.splice(0..0, fresh);
+                }
+                self.mark_read();
+            }
+            Ev::New { chat, msg } => self.incoming(chat, msg),
+            Ev::Edited { chat, msg } => {
+                if let Some(r) = self.find(chat, msg.id) {
+                    r.msg = msg;
+                    r.lay = None;
+                }
+            }
+            Ev::Sent { chat, tmp, msg } => {
+                let Some(o) = self.open.as_mut().filter(|o| o.id == chat) else { return };
+                let known = o.rows.iter().any(|r| r.msg.id == msg.id);
+                match o.rows.iter().position(|r| r.msg.id == tmp && tmp < 0) {
+                    Some(i) if known => drop(o.rows.remove(i)),
+                    Some(i) => {
+                        o.rows[i].msg = msg;
+                        o.rows[i].lay = None;
+                    }
+                    None if !known => o.rows.push(Row::new(msg)),
+                    None => {}
+                }
+            }
+            Ev::SendFailed { chat, tmp } => {
+                if let Some(r) = self.find(chat, tmp) {
+                    r.failed = true;
+                    r.lay = None;
+                }
+            }
+            Ev::Deleted { chat, ids } => {
+                let Some(o) = &mut self.open else { return };
+                // Ids without a chat are global to private chats and small groups only.
+                if chat.map_or(o.id > -1_000_000_000_000, |c| c == o.id) {
+                    o.rows.retain(|r| !ids.contains(&r.msg.id));
+                }
+            }
+            Ev::Reactions { chat, id, text } => {
+                if let Some(r) = self.find(chat, id) {
+                    r.msg.reactions = text;
+                    r.lay = None;
+                }
+            }
+            Ev::ReadIn { chat, unread } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    c.unread = unread;
+                }
+            }
+            Ev::ReadOut { chat, max } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat) {
+                    c.read_out = c.read_out.max(max);
+                }
+            }
+            Ev::Typing(chat) => {
+                if let Some(o) = self.open.as_mut().filter(|o| o.id == chat) {
+                    o.typing = Some(Instant::now() + Duration::from_secs(6));
+                }
+            }
+            Ev::Status { chat, text } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat && c.kind == Kind::User && c.status != "bot") {
+                    c.status = text;
+                }
+            }
+            // Decoded after we were minimised: ask again later.
+            Ev::Image { key, .. } if !self.visible => _ = self.pictures.remove(&key),
+            Ev::Image { key, pixels } => {
+                let picture = pixels.and_then(|p| {
+                    let bytes = p.data.len();
+                    self.g.upload(&p).ok().map(|image| Picture::Ready { image, bytes, used: self.frame })
+                });
+                self.pictures.insert(key, picture.unwrap_or(Picture::Failed));
+                self.evict();
+            }
+            Ev::Progress { name, percent } => {
+                let mut t = Toast::info('\u{e896}', "Downloading", &name);
+                t.percent = Some(percent);
+                t.until = None;
+                self.toast = Some(t);
+            }
+            Ev::Saved(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let mut t = Toast::info('\u{e73e}', "Saved to Downloads", &name);
+                t.button = Some(("Show".into(), Act::ShowFile(path)));
+                self.show(t);
+            }
+            Ev::Sponsored { chat, ad } => {
+                if let Some(o) = self.open.as_mut().filter(|o| o.id == chat) {
+                    o.ad = ad;
+                }
+            }
+            Ev::Devices(d) => self.devices = Some(d),
+            Ev::Info(text) => self.show(Toast::info('\u{e946}', "", &text)),
+            Ev::Error(text) => {
+                self.busy = false;
+                self.show(Toast::info('\u{e7ba}', "Something went wrong", &text));
+            }
+            Ev::Picked(path) => self.send_file(path),
+        }
+        self.schedule();
+    }
+
+    fn find(&mut self, chat: ChatId, id: i32) -> Option<&mut Row> {
+        self.open.as_mut().filter(|o| o.id == chat)?.rows.iter_mut().find(|r| r.msg.id == id)
+    }
+
+    fn incoming(&mut self, fresh: Chat, msg: Msg) {
+        let id = fresh.id;
+        let seen = self.focused && self.visible && !self.show_settings && self.open.as_ref().is_some_and(|o| o.id == id && o.scroll < 60.0);
+        match self.chats.iter_mut().find(|c| c.id == id) {
+            Some(c) => {
+                (c.date, c.preview) = (fresh.date, fresh.preview);
+                if msg.out {
+                    c.unread = 0;
+                } else {
+                    c.unread += 1;
+                }
+            }
+            None => self.chats.push(Chat { unread: !msg.out as i32, ..fresh }),
+        }
+        self.sort_chats();
+        let chat = self.chat(id).cloned();
+        if let Some(o) = self.open.as_mut().filter(|o| o.id == id) {
+            o.typing = None;
+            if !o.rows.iter().any(|r| r.msg.id == msg.id) {
+                let mut row = Row::new(msg.clone());
+                row.born = Instant::now();
+                // Reading older messages: keep the view where it is.
+                if o.scroll > 60.0 {
+                    let h = 60.0;
+                    o.scroll += h;
+                    o.target += h;
+                }
+                o.rows.push(row);
+            }
+        }
+        // A pending question keeps the island; the unread badge is enough.
+        let asking = self.toast.as_ref().is_some_and(|t| t.chat.is_none() && t.button.is_some());
+        if seen {
+            self.mark_read();
+        } else if let Some(chat) = chat.filter(|c| !asking && !c.muted && !c.archived && !msg.out && !msg.service) {
+            let body = if self.settings.previews { chat.preview.clone() } else { "Tap to read".into() };
+            self.show(Toast {
+                over: "New message".into(),
+                title: chat.name.clone(),
+                body,
+                button: Some(("Open".into(), Act::Chat(id))),
+                chat: Some(chat),
+                ..Toast::info(' ', "", "")
+            });
+        }
+    }
+
+    fn sort_chats(&mut self) {
+        self.chats.sort_by_key(|c| (!c.pinned, -c.date));
+    }
+
+    fn mark_read(&mut self) {
+        if !self.focused || !self.visible || self.show_settings {
+            return;
+        }
+        let Some(o) = self.open.as_ref().filter(|o| o.scroll < 60.0 && !o.rows.is_empty()) else { return };
+        let id = o.id;
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id && c.unread > 0) {
+            c.unread = 0;
+            self.send(Cmd::Read(id));
+        }
+    }
+
+    fn reset_account(&mut self) {
+        self.chats.clear();
+        self.open = None;
+        self.found = None;
+        self.devices = None;
+        self.show_settings = false;
+        self.drafts.clear();
+        self.pictures.clear();
+        self.menu = None;
+    }
+
+    fn go(&mut self, screen: Screen) {
+        self.busy = false;
+        self.edit(Field::First).wipe();
+        self.edit(Field::Second).wipe();
+        self.focus = match screen {
+            Screen::Main => Some(Field::Composer),
+            Screen::Loading | Screen::Qr(_) => None,
+            _ => Some(Field::First),
+        };
+        if screen == Screen::Api && self.settings.api_id > 0 {
+            let s = self.settings.clone();
+            self.edit(Field::First).set(&s.api_id.to_string());
+            self.edit(Field::Second).set(&s.api_hash);
+        }
+        self.screen = screen;
+    }
+
+    pub fn show(&mut self, t: Toast) {
+        self.toast = Some(t);
+        self.island_text = 0.0;
+        self.schedule();
+    }
+
+    /// Arm a single one-shot timer for the next thing that expires. No timer, no wakeups.
+    fn schedule(&mut self) {
+        let typing = self.open.as_ref().and_then(|o| o.typing);
+        let next = self.toast.as_ref().and_then(|t| t.until).into_iter().chain(typing).min();
+        unsafe {
+            match next {
+                Some(at) => {
+                    let ms = at.saturating_duration_since(Instant::now()).as_millis() as u32 + 10;
+                    SetTimer(Some(self.hwnd), 1, ms, None);
+                }
+                None => _ = KillTimer(Some(self.hwnd), 1),
+            }
+        }
+    }
+
+    pub fn timer(&mut self) {
+        let now = Instant::now();
+        if self.toast.as_ref().is_some_and(|t| t.until.is_some_and(|u| u <= now)) {
+            self.toast = None;
+            self.island_text = 0.0;
+        }
+        if let Some(o) = &mut self.open
+            && o.typing.is_some_and(|t| t <= now)
+        {
+            o.typing = None;
+        }
+        self.dirty = true;
+        self.schedule();
+    }
+
+    // -------------------------------------------------------- pictures
+
+    pub fn avatar_key(p: &ChatPhoto) -> u64 {
+        match &p.raw {
+            tl::enums::InputFileLocation::InputPeerPhotoFileLocation(l) => l.photo_id as u64 ^ 0xa5a5,
+            _ => 0,
+        }
+    }
+
+    /// Ask for a picture the first time it is actually on screen.
+    pub fn want(&mut self, key: u64, src: &ImageSrc, side: f32) {
+        if !self.pictures.contains_key(&key) && self.link == Link::Online {
+            self.pictures.insert(key, Picture::Loading);
+            let side = (side * self.g.scale).ceil() as u32;
+            self.send(Cmd::Image { key, src: src.clone(), side });
+        }
+    }
+
+    /// Keep decoded pictures under a fixed budget, dropping the longest unseen.
+    fn evict(&mut self) {
+        const BUDGET: usize = 48 << 20;
+        let size = |p: &Picture| if let Picture::Ready { bytes, .. } = p { *bytes } else { 0 };
+        let mut total: usize = self.pictures.values().map(size).sum();
+        while total > BUDGET {
+            let oldest = self.pictures.iter().filter_map(|(k, p)| if let Picture::Ready { used, .. } = p { Some((*used, *k)) } else { None }).min();
+            let Some((used, key)) = oldest.filter(|(used, _)| used + 2 < self.frame) else { break };
+            debug_assert!(used <= self.frame);
+            total -= self.pictures.remove(&key).map_or(0, |p| size(&p));
+        }
+    }
+
+    /// Drop everything that lives on the graphics card. The next resize brings it back.
+    pub fn release_gpu(&mut self) {
+        self.pictures.clear();
+        if let Some(o) = &mut self.open {
+            o.rows.iter_mut().for_each(|r| r.lay = None);
+        }
+        self.edits.iter_mut().for_each(|e| e.view = None);
+        self.g.release();
+    }
+
+    // -------------------------------------------------------- actions
+
+    pub fn act(&mut self, act: Act) {
+        self.dirty = true;
+        self.menu = None;
+        match act {
+            Act::Block | Act::CloseMenu | Act::Msg(_) => {}
+            Act::Minimize => self.syscommand(SC_MINIMIZE),
+            Act::Maximize => self.syscommand(if unsafe { IsZoomed(self.hwnd) }.as_bool() { SC_RESTORE } else { SC_MAXIMIZE }),
+            Act::Close => self.syscommand(SC_CLOSE),
+            Act::Focus(f) => {
+                self.focus = Some(f);
+                let (x, y) = self.mouse;
+                let shift = down(VK_SHIFT);
+                self.edit(f).point(x, y, shift);
+                self.dragging = Some(f);
+            }
+            Act::Chat(id) => self.open(id),
+            Act::Back => {
+                if self.show_settings {
+                    self.show_settings = false;
+                } else {
+                    self.stash_draft();
+                    self.open = None;
+                }
+            }
+            Act::Settings => {
+                self.show_settings = !self.show_settings;
+                self.pane_scroll = (0.0, 0.0);
+                self.devices = None;
+                let proxy = self.settings.proxy.clone();
+                self.edit(Field::Proxy).set(&proxy);
+                self.focus = (!self.show_settings).then_some(Field::Composer);
+            }
+            Act::Send => self.submit_message(),
+            Act::Attach => {
+                let out = self.out.clone();
+                win::pick_file(self.hwnd, move |p| out.send(Ev::Picked(p)));
+            }
+            Act::CancelReply => self.cancel_reply(),
+            Act::ToBottom => {
+                if let Some(o) = &mut self.open {
+                    o.target = 0.0;
+                }
+            }
+            Act::Link { url, ask } => {
+                let Some(full) = win::web_url(&url) else {
+                    return self.show(Toast::info('\u{e72e}', "Blocked", "Only web links can be opened"));
+                };
+                if ask {
+                    let mut t = Toast::info('\u{e774}', "Open this link?", &full);
+                    t.title = win::host(&full).into();
+                    t.body = full.clone();
+                    t.button = Some(("Open".into(), Act::Link { url: full, ask: false }));
+                    t.until = Some(Instant::now() + Duration::from_secs(12));
+                    self.show(t);
+                } else {
+                    self.toast = None;
+                    win::open_url(&full);
+                }
+            }
+            Act::Reveal(id) => {
+                if let Some(o) = &mut self.open
+                    && let Some(r) = o.rows.iter_mut().find(|r| r.msg.id == id)
+                {
+                    r.revealed = true;
+                }
+            }
+            Act::Load(id) => {
+                if let Some(a) = self.row(id).and_then(|r| r.msg.media.clone())
+                    && let Some(src) = &a.image
+                {
+                    self.pictures.remove(&(a.id as u64));
+                    self.want(a.id as u64, src, 420.0);
+                }
+            }
+            Act::Save(id) => {
+                let Some(r) = self.row(id) else { return };
+                if r.msg.protected {
+                    return self.show(Toast::info('\u{e72e}', "Protected", "This chat does not allow saving"));
+                }
+                if let Some(a) = r.msg.media.clone() {
+                    self.send(Cmd::Save { name: net::file_name(&a), media: a.media });
+                }
+            }
+            Act::View(id) => self.viewer = Some(id),
+            Act::CloseView => self.viewer = None,
+            Act::Jump(id) => self.jump(id),
+            Act::Reply(id) => {
+                self.cancel_reply();
+                if let Some(o) = &mut self.open {
+                    o.reply = Some(id);
+                }
+                self.focus = Some(Field::Composer);
+            }
+            Act::Copy(id) => {
+                if let Some(r) = self.row(id) {
+                    win::copy(self.hwnd, &r.msg.text);
+                    self.show(Toast::info('\u{e8c8}', "", "Copied, and kept out of clipboard history"));
+                }
+            }
+            Act::Edit(id) => {
+                let Some(text) = self.row(id).map(|r| r.msg.text.clone()) else { return };
+                self.cancel_reply();
+                if let Some(o) = &mut self.open {
+                    o.editing = Some(id);
+                }
+                self.edit(Field::Composer).set(&text);
+                self.focus = Some(Field::Composer);
+            }
+            Act::AskDelete(id) => {
+                let mut t = Toast::info('\u{e74d}', "Delete message", "Deletes it for everyone");
+                t.button = Some(("Delete".into(), Act::Delete(id)));
+                self.show(t);
+            }
+            Act::Delete(id) => {
+                self.toast = None;
+                if let Some(chat) = self.open.as_ref().map(|o| o.id) {
+                    self.send(Cmd::Delete { chat, id });
+                }
+            }
+            Act::React(id, emoji) => {
+                if let Some(chat) = self.open.as_ref().map(|o| o.id) {
+                    self.send(Cmd::React { chat, id, emoji: emoji.into() });
+                }
+            }
+            Act::Ad => {
+                if let Some(ad) = self.open.as_ref().and_then(|o| o.ad.clone()) {
+                    let mut t = Toast::info('\u{e774}', "Sponsored link", win::host(&ad.url));
+                    t.button = Some(("Open".into(), Act::OpenAd));
+                    self.show(t);
+                }
+            }
+            Act::OpenAd => {
+                self.toast = None;
+                if let Some(ad) = self.open.as_ref().and_then(|o| o.ad.clone()) {
+                    self.send(Cmd::SponsoredClicked(ad.id));
+                    win::open_url(&ad.url);
+                }
+            }
+            Act::CloseIsland => {
+                self.toast = None;
+                self.island_text = 0.0;
+            }
+            Act::ShowFile(path) => {
+                self.toast = None;
+                std::thread::spawn(move || win::reveal(&path));
+            }
+            Act::SendFile(path) => {
+                self.toast = None;
+                self.send_file(path);
+            }
+            Act::Toggle(t) => {
+                let s = &mut self.settings;
+                let value = match t {
+                    Toggle::Capture => &mut s.hide_capture,
+                    Toggle::Sleep => &mut s.sleep,
+                    Toggle::Photos => &mut s.auto_photos,
+                    Toggle::Previews => &mut s.previews,
+                };
+                *value = !*value;
+                win::set_capture_blocked(self.hwnd, s.hide_capture && !self.demo);
+                let s = s.clone();
+                self.send(Cmd::Configure(s));
+            }
+            Act::ApplyProxy => _ = self.apply_proxy(),
+            Act::AskLockDown => {
+                let mut t = Toast::info('\u{e72e}', "Lock down account?", "Overwrites your privacy settings");
+                t.over = "Affects all your devices".into();
+                t.button = Some(("Apply".into(), Act::LockDown));
+                t.until = Some(Instant::now() + Duration::from_secs(15));
+                self.show(t);
+            }
+            Act::LockDown => {
+                self.toast = None;
+                self.send(Cmd::LockDown);
+            }
+            Act::Devices => {
+                self.devices = Some(Vec::new());
+                self.send(Cmd::Devices);
+            }
+            Act::EndDevice(hash) => self.send(Cmd::EndDevice(hash)),
+            Act::AskLogOut => {
+                let mut t = Toast::info('\u{e7e8}', "Log out", "Ends this session and wipes its key");
+                t.button = Some(("Log out".into(), Act::LogOut));
+                self.show(t);
+            }
+            Act::LogOut => {
+                self.toast = None;
+                self.reset_account();
+                self.go(Screen::Loading);
+                self.send(Cmd::LogOut);
+            }
+            Act::UseQr => {
+                self.go(Screen::Qr(String::new()));
+                self.send(Cmd::Qr);
+            }
+            Act::UsePhone => self.go(Screen::Phone),
+            Act::ChangeApi => self.go(Screen::Api),
+            Act::Submit => self.submit_login(),
+        }
+    }
+
+    fn syscommand(&self, sc: u32) {
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0)) };
+    }
+
+    fn stash_draft(&mut self) {
+        if let Some(o) = &self.open {
+            let (id, editing) = (o.id, o.editing.is_some());
+            let text = self.edit(Field::Composer).string();
+            if text.trim().is_empty() || editing {
+                self.drafts.remove(&id);
+            } else {
+                self.drafts.insert(id, text);
+            }
+        }
+    }
+
+    fn open(&mut self, id: ChatId) {
+        self.show_settings = false;
+        self.focus = Some(Field::Composer);
+        if self.toast.as_ref().is_some_and(|t| t.chat.as_ref().is_some_and(|c| c.id == id)) {
+            self.toast = None;
+        }
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            return self.mark_read();
+        }
+        self.stash_draft();
+        // A search result becomes a normal chat once opened.
+        if self.chat(id).is_none() {
+            let Some(c) = self.found.iter().flatten().find(|c| c.id == id).cloned() else { return };
+            self.chats.push(c);
+        }
+        let draft = self.drafts.get(&id).cloned().unwrap_or_default();
+        self.edit(Field::Composer).set(&draft);
+        self.open = Some(Open {
+            id,
+            rows: Vec::new(),
+            more: false,
+            loading: true,
+            scroll: 0.0,
+            target: 0.0,
+            reply: None,
+            editing: None,
+            typing: None,
+            ad: None,
+            ad_seen: false,
+        });
+        self.send(Cmd::History { chat: id, before: 0 });
+        if self.chat(id).is_some_and(|c| c.kind == Kind::Channel) {
+            self.send(Cmd::Sponsored(id));
+        }
+    }
+
+    fn cancel_reply(&mut self) {
+        if let Some(o) = &mut self.open {
+            o.reply = None;
+            if o.editing.take().is_some() {
+                self.edit(Field::Composer).set("");
+            }
+        }
+    }
+
+    fn jump(&mut self, id: i32) {
+        let Some(o) = &mut self.open else { return };
+        match o.rows.iter().position(|r| r.msg.id == id) {
+            Some(i) => {
+                let below: f32 = o.rows[i + 1..].iter().map(|r| r.lay.as_ref().map_or(60.0, |l| l.h)).sum();
+                o.target = (below - 120.0).max(0.0);
+            }
+            None => self.show(Toast::info('\u{e946}', "", "That message is further up")),
+        }
+    }
+
+    fn submit_message(&mut self) {
+        let text = self.edit(Field::Composer).string().trim().to_string();
+        let Some(chat) = self.open_chat().filter(|c| c.can_send).map(|c| c.id) else { return };
+        if text.is_empty() {
+            return;
+        }
+        if text.encode_utf16().count() > 4096 {
+            return self.show(Toast::info('\u{e7ba}', "Too long", "Telegram allows 4096 characters per message"));
+        }
+        self.edit(Field::Composer).set("");
+        self.drafts.remove(&chat);
+        self.last_typing = None;
+        let Some(o) = &mut self.open else { return };
+        if let Some(id) = o.editing.take() {
+            return self.send(Cmd::Edit { chat, id, text });
+        }
+        let reply = o.reply.take();
+        let tmp = self.next_tmp;
+        self.next_tmp -= 1;
+        let mut row = Row::new(Msg { id: tmp, out: true, text: text.clone(), date: net::now(), reply_to: reply, ..Default::default() });
+        row.born = Instant::now();
+        o.rows.push(row);
+        o.target = 0.0;
+        self.send(Cmd::Send { chat, tmp, text, reply });
+    }
+
+    fn send_file(&mut self, path: PathBuf) {
+        match self.open_chat().filter(|c| c.can_send).map(|c| c.id) {
+            Some(chat) => self.send(Cmd::SendFile { chat, path }),
+            None => self.show(Toast::info('\u{e7ba}', "", "Open a chat you can write in first")),
+        }
+    }
+
+    /// Files from drag & drop or the clipboard need a second click before they leave the PC.
+    pub fn offer_file(&mut self, path: PathBuf) {
+        self.dirty = true;
+        let Some(chat) = self.open_chat().filter(|c| c.can_send).cloned() else { return };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let mut t = Toast::info('\u{e8a5}', &format!("Send to {}?", chat.name), &name);
+        t.button = Some(("Send".into(), Act::SendFile(path)));
+        t.until = Some(Instant::now() + Duration::from_secs(15));
+        self.show(t);
+    }
+
+    fn apply_proxy(&mut self) -> bool {
+        let text = self.edit(Field::Proxy).string();
+        let Some(proxy) = net::parse_proxy(&text) else {
+            self.show(Toast::info('\u{e7ba}', "Proxy", "Use ip:port, for example 127.0.0.1:9050"));
+            return false;
+        };
+        if proxy != self.settings.proxy {
+            self.settings.proxy = proxy;
+            if self.screen == Screen::Main {
+                let s = self.settings.clone();
+                self.send(Cmd::Configure(s));
+                self.show(Toast::info('\u{e73e}', "", "Proxy saved. Reconnecting."));
+            }
+        }
+        true
+    }
+
+    fn submit_login(&mut self) {
+        let first = self.edit(Field::First).string().trim().to_string();
+        if self.busy {
+            return;
+        }
+        match &self.screen {
+            Screen::Api => {
+                let hash = self.edit(Field::Second).string().trim().to_lowercase();
+                let id = first.parse::<i32>().ok().filter(|i| *i > 0);
+                let ok = hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+                let (Some(id), true) = (id, ok) else {
+                    return self.show(Toast::info('\u{e7ba}', "Check your API key", "The ID is a number, the hash has 32 characters"));
+                };
+                if !self.apply_proxy() {
+                    return;
+                }
+                (self.settings.api_id, self.settings.api_hash) = (id, hash);
+                self.go(Screen::Loading);
+                let s = self.settings.clone();
+                self.send(Cmd::Start(s));
+                return;
+            }
+            _ if first.is_empty() => return,
+            Screen::Phone => self.send(Cmd::Phone(first)),
+            Screen::Code => self.send(Cmd::Code(first)),
+            Screen::Password(_) => {
+                // Passwords may start or end with spaces.
+                let password = self.edit(Field::First).string();
+                self.edit(Field::First).wipe();
+                self.send(Cmd::Password(password));
+            }
+            _ => return,
+        }
+        self.busy = true;
+    }
+
+    // -------------------------------------------------------- input
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<&Act> {
+        self.hits.iter().rev().find(|(r, _)| r.has(x, y)).map(|(_, a)| a)
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if let Some(f) = self.dragging {
+            self.edit(f).point(x, y, true);
+            self.dirty = true;
+        }
+        let hover = self.hit(x, y).cloned();
+        if hover != self.hover {
+            self.hover = hover;
+            self.dirty = true;
+        }
+    }
+
+    pub fn mouse_leave(&mut self) {
+        if self.dragging.is_none() {
+            self.mouse_move(-1.0, -1.0);
+        }
+    }
+
+    pub fn mouse_down(&mut self, x: f32, y: f32) {
+        self.mouse_move(x, y);
+        self.pressed = self.hover.clone();
+        if let Some(Act::Focus(f)) = self.pressed {
+            self.act(Act::Focus(f));
+        }
+        self.dirty = true;
+    }
+
+    pub fn mouse_up(&mut self, x: f32, y: f32) {
+        self.mouse_move(x, y);
+        self.dragging = None;
+        let pressed = self.pressed.take();
+        if pressed != self.hover {
+            self.menu = None;
+        } else if let Some(act) = pressed.filter(|a| !matches!(a, Act::Focus(_))) {
+            self.act(act);
+        }
+        self.dirty = true;
+    }
+
+    pub fn double_click(&mut self, x: f32, y: f32) {
+        self.mouse_down(x, y);
+        if let Some(Act::Focus(f)) = self.pressed {
+            let e = self.edit(f);
+            e.left(true, false);
+            e.right(true, true);
+            self.dragging = None;
+        }
+    }
+
+    pub fn right_click(&mut self, x: f32, y: f32) {
+        self.menu = None;
+        // Links and media sit on top of their message, so search downwards.
+        let id = self.hits.iter().rev().filter(|(r, _)| r.has(x, y)).map(|(_, a)| a).take_while(|a| **a != Act::Block).find_map(|a| match a {
+            Act::Msg(id) if *id > 0 => Some(*id),
+            _ => None,
+        });
+        self.menu = id.map(|id| Menu { id, x, y });
+        self.dirty = true;
+    }
+
+    pub fn wheel(&mut self, x: f32, delta: f32) {
+        let step = delta * 110.0;
+        let side = self.sidebar();
+        if self.screen != Screen::Main || self.viewer.is_some() {
+        } else if x < side {
+            self.list_scroll.1 -= step;
+        } else if self.show_settings {
+            self.pane_scroll.1 = (self.pane_scroll.1 - step).clamp(0.0, self.pane_max);
+        } else if let Some(o) = &mut self.open {
+            o.target = (o.target + step).max(0.0);
+        }
+        self.menu = None;
+        self.dirty = true;
+    }
+
+    /// Runs after scrolling settled near the bottom.
+    pub fn scrolled(&mut self) {
+        self.mark_read();
+    }
+
+    pub fn focus_changed(&mut self, on: bool) {
+        self.focused = on;
+        self.dirty = true;
+        if self.screen == Screen::Main && self.link == Link::Online && self.presence != Some(on) {
+            self.presence = Some(on);
+            self.send(Cmd::Presence(on));
+        }
+        if on {
+            self.mark_read();
+        }
+    }
+
+    /// Minimised or restored.
+    pub fn set_visible(&mut self, on: bool) {
+        if on == self.visible {
+            return;
+        }
+        self.visible = on;
+        // Stay connected while a login code or password is being looked up.
+        let sleep = self.settings.sleep && matches!(self.screen, Screen::Main | Screen::Qr(_));
+        if on {
+            self.dirty = true;
+            self.last_frame = Instant::now();
+            if sleep {
+                self.send(Cmd::Wake);
+            }
+        } else {
+            if sleep {
+                self.send(Cmd::Sleep);
+                self.toast = None;
+                self.schedule();
+            }
+            self.release_gpu();
+        }
+    }
+
+    pub fn resumed(&mut self) {
+        // After standby the old socket is dead; start clean instead of waiting for a timeout.
+        if self.visible {
+            self.send(Cmd::Sleep);
+            self.send(Cmd::Wake);
+        }
+    }
+
+    pub fn char(&mut self, c: u16) {
+        let Some(f) = self.focus else { return };
+        if c < 32 || c == 127 {
+            return;
+        }
+        self.edit(f).type_char(c);
+        self.typed(f);
+    }
+
+    fn typed(&mut self, f: Field) {
+        self.dirty = true;
+        match f {
+            Field::Search => {
+                self.found = None;
+                self.list_scroll = (0.0, 0.0);
+            }
+            Field::Composer => {
+                let due = self.last_typing.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+                let chat = self.open_chat().filter(|c| c.can_send && c.kind != Kind::Saved && c.kind != Kind::Channel).map(|c| c.id);
+                if let Some(chat) = chat.filter(|_| due && self.link == Link::Online) {
+                    self.last_typing = Some(Instant::now());
+                    self.send(Cmd::Typing(chat));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn key(&mut self, vk: VIRTUAL_KEY) {
+        self.dirty = true;
+        let (ctrl, shift) = (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT));
+        if self.screen == Screen::Main {
+            match vk {
+                VK_ESCAPE => return self.escape(),
+                VK_F if ctrl => {
+                    self.focus = Some(Field::Search);
+                    return self.edit(Field::Search).select_all();
+                }
+                VK_UP | VK_DOWN if down(VK_MENU) => return self.step_chat(vk == VK_DOWN),
+                _ => {}
+            }
+        }
+        if vk == VK_TAB && self.screen == Screen::Api {
+            let order = [Field::First, Field::Second, Field::Proxy];
+            let at = order.iter().position(|f| Some(*f) == self.focus).unwrap_or(2);
+            self.focus = Some(order[(at + if shift { 2 } else { 1 }) % 3]);
+            return;
+        }
+        let Some(f) = self.focus else { return };
+        match vk {
+            VK_RETURN => match f {
+                Field::Composer if shift => {
+                    self.edit(f).insert("\n");
+                }
+                Field::Composer => self.submit_message(),
+                Field::Search => {
+                    let q = self.edit(f).string().trim().to_string();
+                    if q.chars().count() >= 3 {
+                        self.send(Cmd::Search(q));
+                    }
+                }
+                Field::Proxy if self.screen == Screen::Main => _ = self.apply_proxy(),
+                _ => self.submit_login(),
+            },
+            VK_BACK | VK_DELETE => {
+                self.edit(f).delete(vk == VK_BACK, ctrl);
+                self.typed(f);
+            }
+            VK_LEFT => self.edit(f).left(ctrl, shift),
+            VK_RIGHT => self.edit(f).right(ctrl, shift),
+            VK_HOME | VK_END => self.edit(f).line_edge(vk == VK_END, ctrl, shift),
+            VK_UP if f == Field::Composer && self.edit(f).text.is_empty() => self.edit_last(),
+            VK_UP | VK_DOWN => self.edit(f).line_step(vk == VK_DOWN, shift),
+            VK_A if ctrl => self.edit(f).select_all(),
+            VK_Z if ctrl => self.edit(f).undo(),
+            VK_C | VK_X if ctrl => {
+                let secret = matches!(self.screen, Screen::Password(_)) && f == Field::First;
+                let text = self.edit(f).selected();
+                if !text.is_empty() && !secret {
+                    win::copy(self.hwnd, &text);
+                    if vk == VK_X {
+                        self.edit(f).delete(true, false);
+                    }
+                }
+            }
+            VK_V if ctrl => match win::paste(self.hwnd) {
+                Some(win::Clip::Text(t)) => {
+                    self.edit(f).insert(&t);
+                    self.typed(f);
+                }
+                Some(win::Clip::File(p)) if f == Field::Composer => self.offer_file(p),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn escape(&mut self) {
+        if self.menu.take().is_some() || self.viewer.take().is_some() || self.toast.take().is_some() {
+            return;
+        }
+        if self.focus == Some(Field::Search) && (self.found.is_some() || !self.edit(Field::Search).text.is_empty()) {
+            self.found = None;
+            self.edit(Field::Search).set("");
+            self.focus = Some(Field::Composer);
+            return;
+        }
+        match &self.open {
+            _ if self.show_settings => self.act(Act::Settings),
+            Some(o) if o.reply.is_some() || o.editing.is_some() => self.cancel_reply(),
+            Some(_) => self.act(Act::Back),
+            None => {}
+        }
+    }
+
+    fn edit_last(&mut self) {
+        let last = self.open.as_ref().and_then(|o| o.rows.iter().rev().find(|r| r.msg.out && r.msg.id > 0 && !r.msg.service && !r.msg.text.is_empty()));
+        if let Some(id) = last.map(|r| r.msg.id) {
+            self.act(Act::Edit(id));
+        }
+    }
+
+    fn step_chat(&mut self, forward: bool) {
+        let list = self.listed();
+        let at = self.open.as_ref().and_then(|o| list.iter().position(|c| *c == o.id));
+        let next = match (at, forward) {
+            (None, _) => 0,
+            (Some(i), true) => i + 1,
+            (Some(i), false) => i.wrapping_sub(1),
+        };
+        if let Some(id) = list.get(next) {
+            self.open(*id);
+        }
+    }
+
+    /// Chats shown in the sidebar, in order.
+    pub fn listed(&self) -> Vec<ChatId> {
+        let q = self.edits[Field::Search as usize].string().trim().to_lowercase();
+        let hit = |c: &&Chat| {
+            if q.is_empty() {
+                !c.archived
+            } else {
+                c.name.to_lowercase().contains(&q) || c.username.as_ref().is_some_and(|u| u.to_lowercase().contains(q.trim_start_matches('@')))
+            }
+        };
+        self.chats.iter().filter(hit).map(|c| c.id).collect()
+    }
+
+    pub fn compact(&self) -> bool {
+        self.g.w < 720.0
+    }
+
+    pub fn sidebar(&self) -> f32 {
+        match self.compact() {
+            false => 320.0,
+            true if self.open.is_some() || self.show_settings => 0.0,
+            true => self.g.w,
+        }
+    }
+}
+
+impl Toast {
+    pub fn info(icon: char, title: &str, body: &str) -> Self {
+        // A single line of text reads better as the title.
+        let (title, body) = if title.is_empty() { (body, "") } else { (title, body) };
+        Self {
+            chat: None,
+            icon,
+            over: String::new(),
+            title: title.into(),
+            body: body.into(),
+            button: None,
+            until: Some(Instant::now() + Duration::from_secs(6)),
+            percent: None,
+        }
+    }
+}
+
+pub fn down(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(k.0 as i32) < 0 }
+}
+
+/// Caret movement that needs the drawn layout.
+impl Edit {
+    pub fn point(&mut self, x: f32, y: f32, select: bool) {
+        if let Some((l, ox, oy)) = &self.view {
+            let at = gfx::position_at(l, x - ox, y - oy);
+            self.move_to(at, select);
+        }
+    }
+
+    pub fn line_step(&mut self, down: bool, select: bool) {
+        if let Some((l, ..)) = &self.view {
+            let c = gfx::caret_rect(l, self.caret);
+            let y = if down { c.bottom() + c.h / 2.0 } else { c.y - c.h / 2.0 };
+            let at = if y < 0.0 { 0 } else { gfx::position_at(l, c.x, y) };
+            self.move_to(at, select);
+        }
+    }
+
+    pub fn line_edge(&mut self, end: bool, all: bool, select: bool) {
+        let at = match (&self.view, end) {
+            (Some((l, ..)), _) if !all => gfx::position_at(l, if end { 1e5 } else { -1.0 }, gfx::caret_rect(l, self.caret).y + 2.0),
+            (_, true) => self.text.len(),
+            (_, false) => 0,
+        };
+        self.move_to(at, select);
+    }
+}
