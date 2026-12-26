@@ -7,7 +7,7 @@ derived from it. Counts come from simple text searches and are approximate.
 
 | Topic | Telegram Desktop | Telegram Reworked |
 | --- | --- | --- |
-| Size | ~1.58 million lines in `SourceFiles` | ~16 000 lines including tests, one 5 MB executable |
+| Size | ~1.58 million lines in `SourceFiles` | ~16 000 lines including tests, one 7 MB executable |
 | UI | Qt with its own widget toolkit | Direct2D and DirectWrite, both part of Windows |
 | Timers | ~300 `base::Timer` members | One one-shot timer and one for the desktop island, armed only for popups, "typing…", the lock and the next look for updates |
 | Tray | Window **and** tray by default, keeps running after close | Icon only while the window is closed. Close can mean exit instead |
