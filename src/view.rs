@@ -69,6 +69,9 @@ impl Ui {
         let (w, h) = (self.g.w, self.g.h);
 
         self.run_clips();
+        if !self.recording() || self.show_settings || self.show_info {
+            self.hush();
+        }
         let place = match &self.screen {
             _ if self.lock.on => 9,
             Screen::Main => 1,
@@ -124,6 +127,7 @@ impl Ui {
         self.leave(old);
         if !self.lock.on {
             self.draw_viewer();
+            self.draw_story();
             self.draw_sheet();
         }
         self.draw_window_buttons();
@@ -669,7 +673,9 @@ impl Ui {
         }
         let row = if self.settings.on(Toggle::Dense) { 52.0 } else { 68.0 };
         let archived = self.chats.iter().filter(|c| c.archived).count();
-        let lead = if archived > 0 && self.filter == 0 && !searching && self.forward.is_none() { 44.0 } else { 0.0 };
+        let front = self.filter == 0 && !searching && self.forward.is_none();
+        let shelf = if front && archived > 0 { 44.0 } else { 0.0 };
+        let lead = shelf + if front && !self.stories.is_empty() { 44.0 } else { 0.0 };
 
         let view = rect(r.x, top, r.w, r.bottom() - top);
         let max = (lead + order.len() as f32 * row + 40.0 - view.h).max(0.0);
@@ -681,7 +687,19 @@ impl Ui {
         if searching || self.motion != Motion::Full {
             self.places.clear();
         }
-        if lead > scroll {
+        if lead > shelf && lead > scroll {
+            let b = rect(r.x + 8.0, top + shelf - scroll, r.w - 16.0, 40.0);
+            let unseen = self.stories.iter().filter(|s| !s.seen).count();
+            let act = Act::Story(Some(self.stories.iter().position(|s| !s.seen).unwrap_or(0)));
+            let near = self.glow(-29, &act);
+            self.g.fill(b, 16.0, fade(0xff0c0c0e, near));
+            self.g.icon('\u{e916}', Font::Icon, rect(b.x + 14.0, b.y, 36.0, b.h), if unseen > 0 { self.g.link } else { DIM });
+            self.g.label("Stories", Font::Bold, rect(b.x + 67.0, b.y, b.w - 120.0, b.h), Align::Left, if unseen > 0 { TEXT } else { DIM });
+            let count = if unseen > 0 { format!("{unseen} new") } else { self.stories.len().to_string() };
+            self.g.label(&count, Font::Caption, rect(b.x, b.y, b.w - 14.0, b.h), Align::Right, FAINT);
+            self.on(b, act);
+        }
+        if shelf > scroll {
             let b = rect(r.x + 8.0, top - scroll, r.w - 16.0, 40.0);
             let act = Act::Filter(6);
             let near = self.glow(-28, &act);
@@ -1181,6 +1199,9 @@ impl Ui {
             h += l.media.h + 6.0;
         }
         let mut inline = false;
+        if m.poll.is_some() {
+            w = w.max(inner.min(320.0));
+        }
         if !wide.is_empty() {
             let t = g.layout(&wide, Font::Msg, inner);
             for e in &m.entities {
@@ -1204,12 +1225,16 @@ impl Ui {
             w = w.max(size.width);
             // Time shares the last line when it fits.
             let end = gfx::caret_rect(&t, wide.len()).x + 12.0 + foot;
-            if l.footer_inline(m) && end <= inner {
+            if l.footer_inline(m) && m.poll.is_none() && end <= inner {
                 w = w.max(end);
                 inline = true;
             }
             l.text = Some((t, h));
             h += size.height;
+        }
+        if let Some(p) = &m.poll {
+            l.media = rect(0.0, h + 6.0, w, poll_height(p));
+            h += l.media.h + 8.0;
         }
         if let Some(web) = &m.web {
             let t = g.layout(&web.encode_utf16().collect::<Vec<_>>(), Font::Caption, inner - 14.0);
@@ -1295,6 +1320,9 @@ impl Ui {
                 }
             }
         }
+        if let Some(p) = &m.poll {
+            self.draw_poll(p, m.id, rect(x, b.y + l.media.y, w, l.media.h));
+        }
         if let Some((t, wy, wh)) = &l.web {
             self.g.fill(rect(x, b.y + wy, 3.0, *wh), 1.5, self.g.link);
             self.g.clip(rect(x, b.y + wy, w, *wh));
@@ -1345,6 +1373,52 @@ impl Ui {
                     self.g.icon('\u{e73e}', Font::IconSmall, rect(r.x - 4.0, r.y, r.w, r.h), c);
                 }
             }
+        }
+    }
+
+    fn draw_poll(&mut self, p: &Poll, id: i32, r: Rect) {
+        let show = p.closed || p.voted();
+        let link = self.g.link;
+        for (i, a) in p.answers.iter().enumerate() {
+            let line = rect(r.x, r.y + i as f32 * 36.0, r.w, 32.0);
+            let act = Act::Vote(id, Some(i));
+            let open = !p.closed && (!p.voted() || a.chosen && !p.quiz);
+            self.g.fill(line, 10.0, if open && self.hot(&act) { 0x26ffffff } else { 0x12ffffff });
+            let percent = if show && p.total > 0 { (a.voters * 100 + p.total / 2) / p.total } else { 0 };
+            if percent > 0 {
+                let color = match () {
+                    _ if p.quiz && a.correct => 0x4034c759,
+                    _ if p.quiz && a.chosen => 0x40ff453a,
+                    _ => fade(link, 0.22),
+                };
+                self.g.fill(rect(line.x, line.y, (line.w * percent as f32 / 100.0).max(12.0), line.h), 10.0, color);
+            }
+            let mark = if a.chosen || a.picked { "✓ " } else { "" };
+            let right = if show { format!("{percent}%") } else { String::new() };
+            self.g.label(&format!("{mark}{}", a.text), Font::Body, rect(line.x + 10.0, line.y, line.w - 64.0, line.h), Align::Left, TEXT);
+            self.g.label(&right, Font::Caption, rect(line.right() - 52.0, line.y, 42.0, line.h), Align::Right, DIM);
+            if open {
+                self.on(line, act);
+            }
+        }
+        let y = r.y + p.answers.len() as f32 * 36.0;
+        let foot = rect(r.x, y, r.w, 20.0);
+        if p.multiple && !show && p.answers.iter().any(|a| a.picked) {
+            let act = Act::Vote(id, None);
+            self.g.label("Vote", Font::Bold, foot, Align::Center, link);
+            self.on(foot, act);
+        } else {
+            let kind = match () {
+                _ if p.closed => "Closed",
+                _ if p.quiz => "Quiz",
+                _ if p.anonymous => "Anonymous",
+                _ => "Public",
+            };
+            let votes = if p.total == 1 { "1 vote".into() } else { format!("{} votes", p.total) };
+            self.g.label(&format!("{kind} · {votes}"), Font::Caption, foot, Align::Center, DIM);
+        }
+        if show && !p.solution.is_empty() {
+            self.g.label(&p.solution, Font::Caption, rect(r.x, y + 22.0, r.w, 18.0), Align::Left, DIM);
         }
     }
 
@@ -1429,6 +1503,14 @@ impl Ui {
         self.g.icon(glyph, Font::Icon, c, TEXT);
         let x = r.x + 54.0;
         let w = r.w - 54.0;
+        if !a.wave.is_empty() {
+            let done = key.map_or(0.0, |k| self.clip_at(k) / a.secs as f32);
+            let bars: Vec<f32> = a.wave.iter().map(|b| *b as f32 / 31.0).collect();
+            self.draw_wave(&bars, rect(x, r.y + 4.0, w - 50.0, 24.0), done);
+            let text = key.map_or_else(|| a.detail.clone(), |k| length(self.clip_at(k) as i32));
+            self.g.label(&text, Font::Caption, rect(x, r.y + 29.0, w, 16.0), Align::Left, DIM);
+            return self.on(r, act);
+        }
         self.g.label(&a.title, Font::Bold, rect(x, r.y + 5.0, w, 20.0), Align::Left, TEXT);
         if let Some(key) = key {
             let at = self.clip_at(key);
@@ -1440,6 +1522,44 @@ impl Ui {
             self.g.label(&a.detail, Font::Caption, rect(x, r.y + 25.0, w, 18.0), Align::Left, DIM);
         }
         self.on(r, act);
+    }
+
+    /// As many bars as fit, however many there are. What was heard already is brighter.
+    fn draw_wave(&mut self, bars: &[f32], r: Rect, done: f32) {
+        let fit = ((r.w / 4.0) as usize).clamp(1, 80);
+        for i in 0..fit {
+            let from = i * bars.len() / fit;
+            let to = ((i + 1) * bars.len() / fit).clamp(from + 1, bars.len().max(from + 1));
+            let loud = crate::audio::peak(bars.get(from..to).unwrap_or_default());
+            let h = (loud * r.h).max(2.5);
+            let heard = (done * fit as f32 - i as f32).clamp(0.0, 1.0);
+            self.g.fill(rect(r.x + i as f32 * 4.0, r.y + (r.h - h) / 2.0, 2.5, h), 1.25, mix(0x55ffffff, WHITE, heard));
+        }
+    }
+
+    /// The composer while the microphone is open, or a recording waits to be sent.
+    fn draw_recording(&mut self, r: Rect) {
+        let fit = ((r.w - 190.0) / 4.0).max(1.0) as usize;
+        let Some((_, rec)) = &self.voice else { return };
+        let ((secs, bars), running, failed) = (rec.state(fit), rec.running(), rec.failed());
+        if failed {
+            self.voice = None;
+            return self.show(Toast::info('\u{e720}', "No microphone", "None is connected, or Windows keeps apps from using it"));
+        }
+        self.animating |= running;
+        let mid = r.bottom() - 23.0;
+        self.round(-70, rect(r.x + 6.0, mid - 18.0, 36.0, 36.0), '\u{e74d}', Act::Unrecord);
+        let beat = if running && self.motion != Motion::Off { 0.6 + 0.4 * (secs * 4.0).cos() } else { 1.0 };
+        self.g.fill(rect(r.x + 54.0, mid - 5.0, 10.0, 10.0), 5.0, if running { mix(0x20ff453a, RED, beat) } else { FAINT });
+        self.g.label(&length(secs as i32), Font::Bold, rect(r.x + 74.0, mid - 10.0, 60.0, 20.0), Align::Left, TEXT);
+        let shown = bars.len().min(fit);
+        if shown > 0 {
+            // Loud rooms and quiet voices both fill the strip.
+            let top = bars.iter().copied().fold(0.05, f32::max);
+            let bars: Vec<f32> = bars.iter().map(|b| b / top).collect();
+            let w = if running { shown as f32 * 4.0 } else { (r.w - 190.0).min(320.0) };
+            self.draw_wave(&bars, rect(r.right() - 54.0 - w, mid - 13.0, w, 26.0), 1.0);
+        }
     }
 
     /// Official sponsored message. Telegram's API terms require third-party
@@ -1488,24 +1608,44 @@ impl Ui {
             self.leave(old);
         }
         let base = r.bottom() - 41.0;
+        if self.records(o) {
+            self.draw_recording(r);
+            return self.draw_send(o, rect(r.right() - 42.0, base, 36.0, 36.0));
+        }
         self.round(-23, rect(r.x + 6.0, base, 36.0, 36.0), '\u{e723}', Act::Attach);
         if !o.keyboard().is_empty() {
             self.round(-35, rect(r.right() - 82.0, base, 36.0, 36.0), if o.keys { '\u{e70d}' } else { '\u{e765}' }, Act::Keys);
         }
         let f = rect(r.x + 50.0, r.y + bar_h + 13.0, pane.w - 170.0, r.h - bar_h - 27.0);
         self.field(Field::Composer, f, "Message", false);
-        let ready = self.edits[Field::Composer as usize].text.iter().any(|c| *c > 32);
+        self.draw_send(o, rect(r.right() - 42.0, base, 36.0, 36.0));
+    }
+
+    /// Sends what is there. With nothing written, it is the microphone.
+    fn draw_send(&mut self, o: &Open, s: Rect) {
+        let voice = self.records(o);
+        let ready = voice || self.edits[Field::Composer as usize].text.iter().any(|c| *c > 32);
         let t = self.pop(6, 0, ready as u8 as f32);
-        let s = rect(r.right() - 42.0, base, 36.0, 36.0);
-        let near = self.glow(-25, &Act::Send);
-        let held = self.press(-25, s, &Act::Send, near * t.min(1.0));
+        let act = if ready || o.editing.is_some() { Act::Send } else { Act::Record };
+        let near = self.glow(-25, &act);
+        let held = self.press(-25, s, &act, near);
         let old = self.g.pose(0.88 + 0.12 * t, (s.x + 18.0, s.y + 18.0), (0.0, 0.0));
         self.g.fill(s, 18.0, mix(RAISED, WHITE, t));
-        self.g.icon(if o.editing.is_some() { '\u{e73e}' } else { '\u{e74a}' }, Font::Icon, s, mix(FAINT, BLACK, t));
+        let glyph = match act {
+            Act::Record => '\u{e720}',
+            _ if o.editing.is_some() => '\u{e73e}',
+            _ => '\u{e74a}',
+        };
+        self.g.icon(glyph, Font::Icon, s, mix(mix(DIM, TEXT, near), BLACK, t));
         self.g.unpose(old);
         self.leave(held);
-        self.on(s, Act::Send);
+        self.on(s, act);
     }
+}
+
+fn poll_height(p: &Poll) -> f32 {
+    let note = !p.solution.is_empty() && (p.closed || p.voted());
+    p.answers.len() as f32 * 36.0 + 20.0 + if note { 22.0 } else { 0.0 }
 }
 
 impl Lay {

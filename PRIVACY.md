@@ -12,6 +12,10 @@ store any data about you**: no telemetry, no crash reports, no statistics.
 | **my.telegram.org** | Once, if you let the app set up your API key | Your phone number and the login code, which Telegram has anyway |
 | **GitHub** | 8 seconds after the start and every 12 hours, and when you install an update | Your IP address and that somebody uses this app. Not your account, not your version. [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) applies. Turn it off under *Settings → Security → Updates* |
 
+The microphone is used only while you record a voice message. *Set up for me* looks for a
+proxy on this PC and reads the names of network adapters to see a VPN; neither leaves the PC.
+Watching a story tells its author, and votes in public polls are visible to others.
+
 Links you click open in your browser. Nothing else is contacted. With a SOCKS5 proxy set,
 all of the above goes through it, and nothing falls back to a direct connection.
 

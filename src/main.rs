@@ -4,11 +4,13 @@
 //! one-shot timer arrives, and only then draws a frame.
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod convert;
 mod demo;
 mod edit;
 mod files;
 mod gfx;
+mod guard;
 mod image;
 mod json;
 mod lottie;
@@ -25,6 +27,7 @@ mod portal;
 mod seats;
 mod secret;
 mod store;
+mod stories;
 mod ui;
 mod update;
 mod vault;
@@ -93,6 +96,7 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn main() {
+    guard::harden();
     if let Err(e) = run() {
         win::fatal(&format!("Could not start: {}", e.message()));
     }

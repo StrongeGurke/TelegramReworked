@@ -14,7 +14,7 @@ use grammers_client::{
     tl,
 };
 
-use crate::{model::*, secret};
+use crate::{audio::unpack_wave, model::*, secret};
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -122,6 +122,7 @@ pub fn reactions(r: &tl::enums::MessageReactions) -> String {
 
 pub fn preview(m: &Msg, kind: Kind) -> String {
     let what = match &m.media {
+        _ if m.poll.is_some() => format!("📊 {}", m.text),
         Some(a) if m.text.is_empty() => match a.kind {
             MediaKind::Sticker => format!("{} Sticker", a.title),
             _ => a.title.clone(),
@@ -174,6 +175,12 @@ pub fn message(m: &Message) -> Msg {
                 out.web = (!text.is_empty()).then(|| text.chars().take(240).collect());
             }
         }
+        Some(Media::Poll(p)) => {
+            let tl::enums::TextWithEntities::Entities(q) = &p.raw.question;
+            out.text = q.text.clone();
+            out.entities.clear();
+            out.poll = Some(Box::new(poll(&p.raw, &p.raw_results)));
+        }
         Some(media) => match attachment(media) {
             Ok(a) => out.media = Some(a),
             Err(label) => out.text = if out.text.is_empty() { label } else { format!("{label}\n{}", out.text) },
@@ -187,6 +194,41 @@ pub fn message(m: &Message) -> Msg {
         out.entities.clear();
     }
     out
+}
+
+fn poll(p: &tl::types::Poll, results: &tl::types::PollResults) -> Poll {
+    let answers = p.answers.iter().filter_map(|a| {
+        let tl::enums::PollAnswer::Answer(a) = a else { return None };
+        let tl::enums::TextWithEntities::Entities(text) = &a.text;
+        Some(Answer { text: text.text.clone(), option: a.option.clone(), ..Default::default() })
+    });
+    let mut out = Poll {
+        id: p.id,
+        answers: answers.collect(),
+        closed: p.closed,
+        multiple: p.multiple_choice,
+        quiz: p.quiz,
+        anonymous: !p.public_voters,
+        ..Default::default()
+    };
+    tally(&mut out, results);
+    out
+}
+
+/// Put newer numbers into a poll.
+pub fn tally(p: &mut Poll, r: &tl::types::PollResults) {
+    p.total = r.total_voters.unwrap_or(p.total);
+    if let Some(s) = &r.solution {
+        p.solution = s.clone();
+    }
+    for tl::enums::PollAnswerVoters::Voters(v) in r.results.iter().flatten() {
+        let Some(a) = p.answers.iter_mut().find(|a| a.option == v.option) else { continue };
+        a.voters = v.voters.unwrap_or(0);
+        // A "min" update does not know what we picked.
+        if !r.min {
+            (a.chosen, a.correct, a.picked) = (v.chosen, v.correct, false);
+        }
+    }
 }
 
 /// The buttons under a message and the answers a bot offers.
@@ -279,7 +321,7 @@ pub fn attachment(media: Media) -> Result<Attachment, String> {
     };
     let full = || Some(ImageSrc::Full(Source::Cloud(Arc::new(media.clone()))));
     let thumb = |thumbs, want| pick(thumbs, want).map(|(_, s)| ImageSrc::Size(s));
-    let (mut moves, mut secs, mut size) = (false, 0, 0);
+    let (mut moves, mut secs, mut size, mut wave) = (false, 0, 0, vec![]);
     let (kind, id, w, h, title, detail, image) = match &media {
         Media::Photo(p) => {
             if p.ttl_seconds().is_some() {
@@ -323,21 +365,24 @@ pub fn attachment(media: Media) -> Result<Attachment, String> {
                 }
                 _ => {
                     secs = if d.raw.voice || mime.starts_with("audio/") { length.max(1) } else { 0 };
+                    if d.raw.voice
+                        && let Some(tl::enums::Document::Document(raw)) = &d.raw.document
+                    {
+                        let audio = raw.attributes.iter().find_map(|a| if let tl::enums::DocumentAttribute::Audio(a) = a { a.waveform.as_ref() } else { None });
+                        wave = audio.map(|w| unpack_wave(w)).unwrap_or_default();
+                    }
                     let title = if d.raw.voice { "Voice message".into() } else { named("File") };
                     (MediaKind::File, d.id(), 0, 0, title, detail, None)
                 }
             }
         }
-        Media::Poll(p) => {
-            let tl::enums::TextWithEntities::Entities(q) = &p.raw.question;
-            return Err(format!("📊 Poll: {}", q.text));
-        }
+        Media::Poll(_) => return Err("📊 Poll".into()),
         Media::Contact(c) => return Err(format!("👤 {} {}", c.raw.first_name, c.raw.last_name)),
         Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_) => return Err("📍 Location".into()),
         Media::Dice(d) => return Err(format!("{} {}", d.raw.emoticon, d.raw.value)),
         _ => return Err("Unsupported attachment".into()),
     };
-    Ok(Attachment { kind, id, w: w.max(1), h: h.max(1), title, detail, image, media: Source::Cloud(Arc::new(media)), moves, secs, size })
+    Ok(Attachment { kind, id, w: w.max(1), h: h.max(1), title, detail, image, media: Source::Cloud(Arc::new(media)), moves, secs, size, wave })
 }
 
 /// Pictures sent as files load by themselves up to this size.
@@ -355,6 +400,7 @@ pub fn length(secs: i32) -> String {
 /// The same for a file from a secret chat.
 pub fn secret_attachment(f: &secret::File) -> Attachment {
     let kind = f.kind();
+    let wave = if f.voice { unpack_wave(&f.wave) } else { vec![] };
     let source = Source::Secret(Arc::new(f.clone()));
     let size = f.size as usize;
     let thumb = (!f.thumb.is_empty()).then(|| ImageSrc::Here(Arc::new(f.thumb.clone())));
@@ -382,6 +428,7 @@ pub fn secret_attachment(f: &secret::File) -> Attachment {
         moves,
         secs: if plays { f.secs.max(1) } else { 0 },
         size,
+        wave,
     }
 }
 

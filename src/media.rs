@@ -6,9 +6,15 @@ use std::{
     time::Duration,
 };
 
-use grammers_client::{Client, InvocationError, media::Downloadable, message::InputMessage, tl};
+use grammers_client::{
+    Client, InvocationError,
+    media::{Attribute, Downloadable},
+    message::InputMessage,
+    tl,
+};
 
 use crate::{
+    audio::Voice,
     convert::*,
     files, image,
     image::Pixels,
@@ -192,7 +198,7 @@ impl Net {
                 Some(b) => b,
                 None => tokio::fs::read(&path).await?,
             };
-            let msg = self.send_secret(chat, "", None, Some((clean, photo, data))).await?;
+            let msg = self.send_secret(chat, "", None, Some((clean, photo, data, None))).await?;
             self.send(Ev::Sent { chat, tmp: 0, msg });
             return Ok(());
         }
@@ -207,6 +213,28 @@ impl Net {
         };
         let sent = c.send_message(peer, msg).await?;
         self.send(Ev::Sent { chat, tmp: 0, msg: message(&sent) });
+        Ok(())
+    }
+
+    /// If it fails, the recording comes back so that nothing has to be said twice.
+    pub async fn send_voice(&self, c: &Client, chat: ChatId, voice: Voice, reply: Option<i32>) -> Res {
+        let result = async {
+            if chat >= SECRET {
+                let file = ("voice.ogg".into(), false, voice.ogg.clone(), Some((voice.secs, voice.wave.clone())));
+                return self.send_secret(chat, "", reply, Some(file)).await;
+            }
+            let up = c.upload_stream(&mut &voice.ogg[..], voice.ogg.len(), "voice.ogg".into()).await?;
+            let about = Attribute::Voice { duration: Duration::from_secs(voice.secs as u64), waveform: Some(voice.wave.clone()) };
+            let msg = InputMessage::new().mime_type("audio/ogg").reply_to(reply).document(up).attribute(about);
+            Ok(message(&c.send_message(self.peer(chat)?, msg).await?))
+        };
+        match result.await {
+            Ok(msg) => self.send(Ev::Sent { chat, tmp: 0, msg }),
+            Err(e) => {
+                self.send(Ev::VoiceBack { chat, voice });
+                return Err(e);
+            }
+        }
         Ok(())
     }
 }

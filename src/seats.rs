@@ -81,7 +81,7 @@ impl Ui {
             Ev::Gone => (),
             Ev::Is(id) => _ = self.parked.insert(id, seat),
             // Nobody asked for these any more.
-            Ev::Error(_) | Ev::Info(_) | Ev::Show(_) | Ev::Url(_) => _ = self.parked.insert(to, seat),
+            Ev::Error(_) | Ev::Info(_) | Ev::Show(_) | Ev::Url(_) | Ev::VoiceBack { .. } => _ = self.parked.insert(to, seat),
             ev => {
                 self.sit(&mut seat);
                 let front = std::mem::replace(&mut self.account, to);

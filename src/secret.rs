@@ -207,6 +207,8 @@ pub struct File {
     pub photo: bool,
     pub looped: bool,
     pub voice: bool,
+    /// Bars of a voice message.
+    pub wave: Vec<u8>,
 }
 
 impl File {
@@ -721,13 +723,17 @@ impl Secret {
             if let Some(f) = &n.file {
                 (f.dc, f.print, f.id).put_all(&mut b);
                 (f.w, f.h, f.hash).put_all(&mut b);
-                (f.secs, f.photo as i32 | (f.looped as i32) << 1 | (f.voice as i32) << 2, f.sealed_size).put_all(&mut b);
+                let flags = f.photo as i32 | (f.looped as i32) << 1 | (f.voice as i32) << 2 | (!f.wave.is_empty() as i32) << 3;
+                (f.secs, flags, f.sealed_size).put_all(&mut b);
                 f.size.put(&mut b);
                 f.key.put(&mut b);
                 f.iv.put(&mut b);
                 f.mime.put(&mut b);
                 f.name.put(&mut b);
                 f.thumb.put(&mut b);
+                if !f.wave.is_empty() {
+                    f.wave.put(&mut b);
+                }
             }
         }
         b
@@ -781,6 +787,9 @@ impl Secret {
                 (f.photo, f.looped, f.voice) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 (f.sealed_size, f.size, f.key, f.iv) = (get(c)?, get(c)?, get(c)?, get(c)?);
                 (f.mime, f.name, f.thumb) = (get(c)?, get(c)?, get(c)?);
+                if flags & 8 != 0 {
+                    f.wave = get(c)?;
+                }
                 i.note.file = Some(f);
             }
             s.items.push(i);
@@ -898,8 +907,15 @@ fn note_bytes(n: &Note) -> Vec<u8> {
         if !f.photo {
             mark(&mut b, 0x1cb5c415);
             1i32.put(&mut b);
-            mark(&mut b, 0x15590068);
-            f.name.put(&mut b);
+            if f.voice {
+                mark(&mut b, 0x9852f9c6);
+                mark(&mut b, 1 << 10 | 1 << 2);
+                f.secs.put(&mut b);
+                f.wave.put(&mut b);
+            } else {
+                mark(&mut b, 0x15590068);
+                f.name.put(&mut b);
+            }
         }
         // Caption: the text above serves as one.
         String::new().put(&mut b);
@@ -1217,7 +1233,7 @@ fn read_attributes(c: &mut Cursor, f: &mut File) -> Read<()> {
                     }
                 }
                 if flags & 1 << 2 != 0 {
-                    get::<Vec<u8>>(c)?;
+                    f.wave = get(c)?;
                 }
             }
             0x15590068 => f.name = get(c)?,

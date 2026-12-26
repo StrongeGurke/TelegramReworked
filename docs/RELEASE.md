@@ -11,6 +11,16 @@ They were built by the public workflow in this repository. You can check that yo
 gh attestation verify TelegramReworked-Setup.exe --repo StrongeGurke/TelegramReworked
 ```
 
+**New in 0.6.0**
+- **Voice messages:** with nothing typed, the send button records one.
+- **Polls:** vote, take a vote back, answer quizzes. Right-click a group or channel to make one.
+- **Stories** of your contacts and channels, above the chat list.
+- **Proxy in one click:** *Settings → Security → Set up for me* finds Tor or another proxy on
+  this PC and tells you whether a VPN is connected.
+- **Hardening:** other programs cannot inject hooks, and libraries from network shares are refused.
+- Voice messages, polls, stories and the proxy search are new and have not been tried with many
+  accounts yet. Please report what does not work.
+
 **New in 0.5.1**
 - After an update the app says so and links to what is new.
 - If GitHub cannot be reached, for example right after Windows started, the app looks for

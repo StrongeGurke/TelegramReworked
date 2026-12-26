@@ -186,6 +186,15 @@ impl Ui {
 
     /// What happens on this PC.
     fn tab_security(&mut self, x: f32, y: &mut f32, w: f32) {
+        // The one thing about this account which decides whether a stolen SMS code is enough.
+        if let Some(two_step) = self.profile.as_ref().map(|p| p.password) {
+            self.section(x, y, "Account");
+            let (state, color) = if two_step { ("On", GREEN) } else { ("Off", AMBER) };
+            self.lines(290, x, y, w, &[('\u{e8d7}', "Two-step verification", state.into(), Act::Block, color)]);
+            if !two_step {
+                self.warn(x, y, w, "Turn it on in an official app: without it, a stolen SMS code opens your account.");
+            }
+        }
         self.section(x, y, "Passcode");
         let lock = |glyph, name, act| (glyph, name, String::new(), act, TEXT);
         if self.lock.set {
@@ -231,6 +240,8 @@ impl Ui {
         self.pill(-61, rect(x + w - 100.0, *y, 100.0, 46.0), "Apply", false, Act::ApplyProxy);
         *y += 52.0;
         self.note(x, y, w, "Hides your address from Telegram. With a proxy set there is no fallback to a direct connection.");
+        let find = ('\u{e721}', "Set up for me", "Finds Tor, proxy, VPN".into(), Act::Probe, TEXT);
+        self.lines(305, x, y, w, &[find]);
         self.section(x, y, "Updates");
         let rows = [(
             Toggle::Updates,

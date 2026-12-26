@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use grammers_client::media::{ChatPhoto, Media, PhotoSize};
 
-use crate::{image::Pixels, player::Clip, secret, vault::Settings};
+use crate::{audio::Voice, image::Pixels, player::Clip, secret, vault::Settings};
 
 /// Bot-API style dialog id: unique across users, groups and channels.
 pub type ChatId = i64;
@@ -117,6 +117,38 @@ pub struct Attachment {
     /// Length in seconds of what can be played, 0 for everything else.
     pub secs: i32,
     pub size: usize,
+    /// How loud a voice message is along the way, from 0 to 31.
+    pub wave: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Answer {
+    pub text: String,
+    pub option: Vec<u8>,
+    pub voters: i32,
+    pub chosen: bool,
+    /// Quizzes only, and only after an answer.
+    pub correct: bool,
+    /// Ticked but not sent yet, where several answers are allowed.
+    pub picked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Poll {
+    pub id: i64,
+    pub answers: Vec<Answer>,
+    pub total: i32,
+    pub closed: bool,
+    pub multiple: bool,
+    pub quiz: bool,
+    pub anonymous: bool,
+    pub solution: String,
+}
+
+impl Poll {
+    pub fn voted(&self) -> bool {
+        self.answers.iter().any(|a| a.chosen)
+    }
 }
 
 /// What a button under a message does.
@@ -154,6 +186,8 @@ pub struct Msg {
     /// The chat forbids copying and saving.
     pub protected: bool,
     pub buttons: Buttons,
+    /// Its question is the text of the message.
+    pub poll: Option<Box<Poll>>,
     /// Answers a bot offers. `Some(empty)` takes them away again.
     pub keyboard: Option<Vec<Vec<String>>>,
     /// Seconds until a secret message disappears after it was read.
@@ -307,6 +341,13 @@ pub enum Own {
 }
 
 pub enum Cmd {
+    /// Look for a proxy on this PC and for a VPN.
+    Probe,
+    Stories,
+    StorySeen {
+        peer: ChatId,
+        id: i32,
+    },
     // For the whole app
     /// Connect this account and show it.
     Use(AccountId),
@@ -350,6 +391,11 @@ pub enum Cmd {
         text: String,
         reply: Option<i32>,
     },
+    SendVoice {
+        chat: ChatId,
+        voice: Voice,
+        reply: Option<i32>,
+    },
     SendFile {
         chat: ChatId,
         path: PathBuf,
@@ -362,6 +408,17 @@ pub enum Cmd {
     Delete {
         chat: ChatId,
         id: i32,
+    },
+    Vote {
+        chat: ChatId,
+        id: i32,
+        options: Vec<Vec<u8>>,
+    },
+    NewPoll {
+        chat: ChatId,
+        question: String,
+        answers: Vec<String>,
+        multiple: bool,
     },
     React {
         chat: ChatId,
@@ -442,6 +499,11 @@ pub enum Cmd {
 }
 
 pub enum Ev {
+    Probed {
+        proxy: Option<String>,
+        vpn: Option<String>,
+    },
+    Stories(Vec<crate::stories::Story>),
     Link(Link),
     /// All accounts on this PC, and the one to show.
     Accounts(Vec<Login>, AccountId),
@@ -492,6 +554,11 @@ pub enum Ev {
         chat: ChatId,
         msg: Msg,
     },
+    /// A voice message that could not be sent.
+    VoiceBack {
+        chat: ChatId,
+        voice: Voice,
+    },
     Sent {
         chat: ChatId,
         tmp: i32,
@@ -505,6 +572,12 @@ pub enum Ev {
     Deleted {
         chat: Option<ChatId>,
         ids: Vec<i32>,
+    },
+    /// New numbers for a poll, wherever it is shown.
+    Poll {
+        id: i64,
+        results: Box<grammers_tl_types::types::PollResults>,
+        closed: Option<bool>,
     },
     Reactions {
         chat: ChatId,

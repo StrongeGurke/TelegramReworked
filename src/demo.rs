@@ -8,7 +8,14 @@ use grammers_client::{
     tl,
 };
 
-use crate::{convert::now, image::Pixels, model::*, player::Clip, portal::TOO_MANY, update::Release};
+use crate::{
+    convert::{length, now},
+    image::Pixels,
+    model::*,
+    player::Clip,
+    portal::TOO_MANY,
+    update::Release,
+};
 
 const ALEX: AccountId = 1;
 const WORK: AccountId = 2;
@@ -66,7 +73,7 @@ fn msg(id: i32, out: bool, ago: i64, text: &str) -> Msg {
 fn photo(id: i64, w: i32, h: i32) -> Attachment {
     let media = Source::Cloud(Arc::new(Media::Photo(Photo::from_raw(tl::types::PhotoEmpty { id }.into()))));
     let image = Some(ImageSrc::Full(media.clone()));
-    Attachment { kind: MediaKind::Photo, id, w, h, title: "Photo".into(), detail: String::new(), image, media, moves: false, secs: 0, size: 0 }
+    Attachment { kind: MediaKind::Photo, id, w, h, title: "Photo".into(), detail: String::new(), image, media, moves: false, secs: 0, size: 0, wave: vec![] }
 }
 
 const FILM: i64 = 80;
@@ -103,6 +110,7 @@ fn history(chat: ChatId) -> Vec<Msg> {
             .zip(["Ada", "Leo", "Leo", "Jonas"])
             .enumerate()
             .map(|(i, (t, who))| Msg { sender: who.into(), sender_id: who.len() as i64, ..msg(50 + i as i32, false, 4_000 - i as i64 * 700, t) })
+            .chain([Msg { sender: "Ada".into(), sender_id: 3, poll: Some(Box::new(poll())), ..msg(60, false, 1_500, "Which day do we climb?") }])
             .collect(),
         NORA => vec![
             msg(201, false, 1_000, "This one is end-to-end encrypted"),
@@ -133,13 +141,23 @@ fn history(chat: ChatId) -> Vec<Msg> {
             vec![
                 Msg { media: Some(moving(STICKER, MediaKind::Sticker, 180, 180, 0)), ..msg(400, true, 261_000, "") },
                 Msg { media: Some(moving(FILM, MediaKind::Video, 640, 405, 8)), ..msg(401, false, 260_500, "") },
-                Msg { media: Some(Attachment { image: None, ..moving(VOICE, MediaKind::File, 1, 1, 8) }), ..msg(402, false, 260_000, "") },
+                Msg { media: Some(Attachment { image: None, wave: bars(), ..moving(VOICE, MediaKind::File, 1, 1, 8) }), ..msg(402, false, 260_000, "") },
             ]
         }
         id => vec![msg(40, false, 5_400, &chats().into_iter().find(|c| c.id == id).map(|c| c.preview).unwrap_or_default())],
     };
     list.reverse();
     list
+}
+
+fn poll() -> Poll {
+    let answer = |t: &str, voters| Answer { text: t.into(), option: t.into(), voters, ..Default::default() };
+    Poll { id: 1, answers: vec![answer("Saturday", 3), answer("Sunday", 1), answer("Next week", 0)], total: 4, anonymous: true, ..Default::default() }
+}
+
+/// What a sentence or two looks like.
+fn bars() -> Vec<u8> {
+    (0..100).map(|i| i as f32).map(|i| ((i * 0.9).sin() * (i * 0.23).cos()).abs() * 26.0 + 2.0).map(|b| b as u8).collect()
 }
 
 fn logins(active: AccountId) -> Ev {
@@ -162,6 +180,7 @@ pub fn start() -> Reply {
         (ALEX, Ev::Link(Link::Online)),
         (ALEX, Ev::Ready { name: "Alex Demo".into() }),
         (ALEX, Ev::Chats { list: chats(), reset: true, more: false }),
+        (ALEX, Ev::Stories(stories())),
     ]
 }
 
@@ -243,6 +262,19 @@ pub fn reply(account: AccountId, cmd: Cmd) -> Reply {
         Cmd::CheckUpdate { .. } => vec![Ev::Release(Box::new(Release { version: "9.9.9".into(), url: String::new(), sha256: String::new() }))],
         Cmd::History { chat, before: 0 } => vec![Ev::History { chat, before: 0, list: history(chat), more: false }],
         Cmd::Send { chat, tmp, text, reply } => vec![Ev::Sent { chat, tmp, msg: Msg { reply_to: reply, ..msg(1000 - tmp, true, 0, &text) } }],
+        Cmd::SendVoice { chat, voice, reply } => {
+            let wave = crate::audio::unpack_wave(&voice.wave);
+            let a = Attachment {
+                kind: MediaKind::File,
+                title: "Voice message".into(),
+                detail: length(voice.secs),
+                image: None,
+                secs: voice.secs,
+                wave,
+                ..photo(VOICE + 1, 1, 1)
+            };
+            vec![Ev::Sent { chat, tmp: 0, msg: Msg { reply_to: reply, media: Some(a), ..msg(1000 + now() as i32 % 100_000, true, 0, "") } }]
+        }
         Cmd::Delete { chat, id } => vec![Ev::Deleted { chat: Some(chat), ids: vec![id] }],
         Cmd::React { chat, id, emoji } => vec![Ev::Reactions { chat, id, text: format!("{emoji} 1") }],
         Cmd::Search(_) => vec![Ev::Found(vec![])],
@@ -338,4 +370,12 @@ fn dusk(w: u32) -> Pixels {
         }
     }
     Pixels { w, h, data }
+}
+
+fn stories() -> Vec<crate::stories::Story> {
+    let story = |peer, name: &str, id, media: i64, caption: &str| {
+        let (name, caption) = (name.into(), caption.into());
+        crate::stories::Story { peer, name, id, date: now() - 3_600, seen: false, caption, media: photo(media, 720, 1080) }
+    };
+    vec![story(2, "Mira Falk", 1, 77, "Morning at the lake"), story(2, "Mira Falk", 2, 77, "Still there"), story(1, "Ada Winter", 3, 77, "")]
 }

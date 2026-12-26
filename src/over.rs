@@ -58,6 +58,9 @@ impl Ui {
                     } else {
                         add('\u{e74f}', "Mute", tweak(Tweak::Mute(i32::MAX)))
                     }
+                    if c.can_send && matches!(c.kind, Kind::Group | Kind::Channel | Kind::Saved) {
+                        add('\u{e9d2}', "New poll", Act::Ask(Ask::Poll(id, false)));
+                    }
                     add('\u{e7b8}', if c.archived { "Take out of the archive" } else { "Archive" }, tweak(Tweak::Archive(!c.archived)));
                 }
                 if person && !c.bot {

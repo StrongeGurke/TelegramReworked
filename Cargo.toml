@@ -1,6 +1,6 @@
 [package]
 name = "telegram-reworked"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Unofficial Telegram client for Windows 11: native, AMOLED black, private."
 license = "MIT"
@@ -23,6 +23,7 @@ grammers-tl-types = "0.12"
 image-webp = "0.2"
 md5 = "0.8"
 num-bigint = "0.5"
+opus-pure = "0.2"
 pbkdf2 = { version = "0.13", features = ["hmac"] }
 qrcodegen = "1.8"
 schannel = "0.1"
@@ -46,6 +47,9 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Media_MediaFoundation",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

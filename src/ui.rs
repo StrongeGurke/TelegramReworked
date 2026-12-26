@@ -10,6 +10,7 @@ use grammers_client::{media::ChatPhoto, tl};
 use windows::Win32::{Foundation::*, Graphics::DirectWrite::IDWriteTextLayout, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*};
 
 use crate::{
+    audio::Recorder,
     convert::{file_name, now, preview},
     demo,
     edit::Edit,
@@ -61,6 +62,11 @@ pub enum Screen {
 pub enum Act {
     /// Swallows clicks so they do not reach what is underneath.
     Block,
+    Probe,
+    NoProxy,
+    Story(Option<usize>),
+    Vote(i32, Option<usize>),
+    PollMany(ChatId, bool),
     Minimize,
     Maximize,
     Close,
@@ -70,6 +76,9 @@ pub enum Act {
     Settings,
     Send,
     Attach,
+    Record,
+    /// Throw the recording away.
+    Unrecord,
     CancelReply,
     ToBottom,
     Msg(i32),
@@ -182,6 +191,11 @@ pub enum Ask {
     NoPasscode,
     Clear(ChatId),
     Delete(ChatId),
+    Poll(ChatId, bool),
+}
+
+fn choices(text: &str) -> Vec<String> {
+    text.split(';').map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect()
 }
 
 /// The question on screen.
@@ -427,11 +441,15 @@ pub struct Ui {
     pub menu: Option<Menu>,
     /// Photo shown full-window.
     pub viewer: Option<i32>,
+    pub stories: Vec<crate::stories::Story>,
+    pub story: Option<usize>,
     /// What to keep drawing while the menu and the photo fade out.
     pub closing: (Option<Menu>, Option<i32>),
     pub pictures: HashMap<u64, Picture>,
     pub clips: HashMap<u64, Moving>,
     pub playing: Option<Playing>,
+    /// A voice message being recorded, or waiting to be sent, and the chat it is for.
+    pub voice: Option<(ChatId, Recorder)>,
     pub frame: u32,
     // Input
     pub hits: Vec<(Rect, Act)>,
@@ -524,10 +542,13 @@ impl Ui {
             toast: None,
             menu: None,
             viewer: None,
+            stories: vec![],
+            story: None,
             closing: (None, None),
             pictures: HashMap::new(),
             clips: HashMap::new(),
             playing: None,
+            voice: None,
             frame: 0,
             hits: Vec::new(),
             mouse: (-1.0, -1.0),
@@ -761,7 +782,10 @@ impl Ui {
             }
             Ev::NeedCode => self.go(Screen::Code),
             Ev::NeedPassword(hint) => self.go(Screen::Password(hint)),
+            Ev::Probed { proxy, vpn } => self.probed(proxy, vpn),
+            Ev::Stories(list) => (self.stories, self.story) = (list, None),
             Ev::Ready { name } => {
+                self.send(Cmd::Stories);
                 self.me = name;
                 self.second_code = false;
                 if self.screen != Screen::Main {
@@ -852,6 +876,11 @@ impl Ui {
                     None => {}
                 }
             }
+            Ev::VoiceBack { chat, voice } => {
+                if self.voice.is_none() {
+                    self.voice = Some((chat, Recorder::again(voice)));
+                }
+            }
             Ev::SendFailed { chat, tmp } => {
                 if let Some(r) = self.find(chat, tmp) {
                     r.failed = true;
@@ -864,6 +893,15 @@ impl Ui {
                 if chat.map_or(o.id > -1_000_000_000_000 && o.id < SECRET, |c| c == o.id) {
                     o.rows.retain(|r| !ids.contains(&r.msg.id));
                     o.rows.iter_mut().for_each(|r| r.lay = None);
+                }
+            }
+            Ev::Poll { id, results, closed } => {
+                for r in self.open.iter_mut().flat_map(|o| &mut o.rows) {
+                    if let Some(p) = r.msg.poll.as_mut().filter(|p| p.id == id) {
+                        crate::convert::tally(p, &results);
+                        p.closed = closed.unwrap_or(p.closed);
+                        r.lay = None;
+                    }
                 }
             }
             Ev::Reactions { chat, id, text } => {
@@ -1187,9 +1225,28 @@ impl Ui {
     /// Close whatever floats above the chats.
     pub fn put_away(&mut self) {
         (self.menu, self.viewer, self.closing) = (None, None, (None, None));
+        (self.stories, self.story) = (vec![], None);
         self.close_sheet();
         self.stop();
+        self.voice = None;
         self.toast = None;
+    }
+
+    /// The microphone is only open while its picture is on screen.
+    pub fn hush(&mut self) {
+        if let Some((_, r)) = &mut self.voice {
+            r.stop();
+        }
+    }
+
+    /// Whether the composer shows a recording.
+    pub fn recording(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| self.records(o))
+    }
+
+    /// The same while drawing, when the open chat is taken out.
+    pub fn records(&self, o: &Open) -> bool {
+        o.editing.is_none() && self.voice.as_ref().is_some_and(|v| v.0 == o.id)
     }
 
     fn go(&mut self, screen: Screen) {
@@ -1352,6 +1409,13 @@ impl Ui {
         let sheet = match &ask {
             Ask::Group => new("New group", "People can join with the invite link on the group's page.", &[("Name of the group", false)], "Create"),
             Ask::Channel => new("New channel", "Only you can post. Others read along.", &[("Name of the channel", false)], "Create"),
+            Ask::Poll(_, many) => {
+                let fields = [("Question", false), ("Answers, separated by ;", false)];
+                let mut s = new("New poll", if *many { "People may pick several answers." } else { "People pick one answer." }, &fields, "Send");
+                let Ask::Poll(chat, _) = ask else { unreachable!() };
+                s.or = Some((if *many { "Allow only one answer" } else { "Allow several answers" }, Act::PollMany(chat, !*many)));
+                s
+            }
             Ask::Join => new("Join a chat", "Paste an invite link, or type a public name such as @durov.", &[("Link or name", false)], "Open"),
             Ask::Name => {
                 start = [p.first, p.last];
@@ -1425,6 +1489,8 @@ impl Ui {
         let first = a.trim().to_string();
         let problem = match &ask {
             Ask::Group | Ask::Channel | Ask::Join | Ask::Name | Ask::Title(_) if first.is_empty() => "This cannot stay empty",
+            Ask::Poll(..) if first.is_empty() => "Ask something",
+            Ask::Poll(..) if !(2..=10).contains(&choices(&b).len()) => "Give two to ten answers",
             Ask::Passcode => {
                 let (new, again) = if self.lock.set { (&b, &c) } else { (&a, &b) };
                 match () {
@@ -1444,6 +1510,7 @@ impl Ui {
         let cmd = match ask {
             Ask::Group | Ask::Channel => Cmd::Create { title: first, channel: ask == Ask::Channel },
             Ask::Join => Cmd::Join(first),
+            Ask::Poll(chat, multiple) => Cmd::NewPoll { chat, question: first, answers: choices(&b), multiple },
             Ask::Name => Cmd::Own(Own::Name(first, b.trim().into())),
             Ask::Bio => Cmd::Own(Own::Bio(first)),
             Ask::Username => Cmd::Own(Own::Username(first.trim_start_matches('@').into())),
@@ -1478,12 +1545,16 @@ impl Ui {
         self.stop();
         let Some(chat) = self.open.as_ref().map(|o| o.id) else { return };
         let Some(a) = self.row(id).and_then(|r| r.msg.media.clone()) else { return };
+        self.play_media(id, chat, id, a);
+    }
+
+    pub fn play_media(&mut self, id: i32, chat: ChatId, msg: i32, a: Attachment) {
         // Not the same thing as a still or silent version of it.
         let key = a.id as u64 ^ 0x50f7;
         self.playing = Some(Playing { id, key, _sound: None });
         self.clips.insert(key, Moving::Loading);
         let side = (self.g.w.max(self.g.h) * self.g.scale).min(1280.0) as u32;
-        self.send(Cmd::Clip { key, src: a.media, from: (chat, id), side, once: true });
+        self.send(Cmd::Clip { key, src: a.media, from: (chat, msg), side, once: true });
     }
 
     pub fn stop(&mut self) {
@@ -1816,6 +1887,13 @@ impl Ui {
                 self.load_tab();
             }
             Act::Send => self.submit_message(false),
+            Act::Record => {
+                if let Some(chat) = self.open.as_ref().map(|o| o.id) {
+                    self.stop();
+                    self.voice = Some((chat, Recorder::start(self.demo)));
+                }
+            }
+            Act::Unrecord => self.voice = None,
             Act::Attach => {
                 let (out, account) = (self.out.clone(), self.account);
                 win::pick_file(self.hwnd, move |p| out.send(account, Ev::Picked(p)));
@@ -1917,6 +1995,21 @@ impl Ui {
                     self.send(Cmd::Delete { chat, id });
                 }
             }
+            Act::Story(at) => self.show_story(at),
+            Act::Probe => self.send(Cmd::Probe),
+            Act::NoProxy => {
+                self.toast = None;
+                self.edit(Field::Proxy).set("");
+                self.apply_proxy();
+            }
+            Act::PollMany(chat, many) => {
+                let typed = SHEET_FIELDS.map(|f| self.edits[f as usize].string());
+                self.ask(Ask::Poll(chat, many));
+                for (f, text) in SHEET_FIELDS.into_iter().zip(typed) {
+                    self.edit(f).set(&text);
+                }
+            }
+            Act::Vote(id, at) => self.vote(id, at),
             Act::React(id, emoji) => {
                 if let Some(chat) = self.open.as_ref().map(|o| o.id) {
                     self.send(Cmd::React { chat, id, emoji: emoji.into() });
@@ -2031,7 +2124,7 @@ impl Ui {
         if self.show_settings && self.screen == Screen::Main {
             match self.tab {
                 4 if self.rules.is_none() => self.send(Cmd::Rules),
-                5 => self.send(Cmd::Profile),
+                3 | 5 => self.send(Cmd::Profile),
                 _ => {}
             }
         }
@@ -2097,6 +2190,7 @@ impl Ui {
         }
         self.stash_draft();
         self.stop();
+        self.hush();
         // A search result becomes a normal chat once opened.
         if self.chat(id).is_none() {
             let Some(c) = self.found.iter().flatten().find(|c| c.id == id).cloned() else { return };
@@ -2139,7 +2233,22 @@ impl Ui {
         }
     }
 
+    fn submit_voice(&mut self) {
+        let Some((chat, recorder)) = self.voice.take() else { return };
+        if recorder.state(0).0 < 0.5 {
+            // Clicked by accident.
+            return;
+        }
+        let Some(voice) = recorder.finish() else { return };
+        let reply = self.open.as_mut().and_then(|o| o.reply.take());
+        self.show(Toast::info('\u{e720}', "", "Sending the voice message"));
+        self.send(Cmd::SendVoice { chat, voice, reply });
+    }
+
     fn submit_message(&mut self, sure: bool) {
+        if self.recording() {
+            return self.submit_voice();
+        }
         let text = self.edit(Field::Composer).string().trim().to_string();
         let Some((chat, name, many)) = self.open_chat().filter(|c| c.can_send).map(|c| (c.id, c.name.clone(), matches!(c.kind, Kind::Group | Kind::Channel)))
         else {
@@ -2177,6 +2286,49 @@ impl Ui {
         o.rows.push(row);
         o.target = 0.0;
         self.send(Cmd::Send { chat, tmp, text, reply });
+    }
+
+    /// A click on an answer: vote, tick it, or take the vote back. `None` sends the ticks.
+    fn vote(&mut self, id: i32, at: Option<usize>) {
+        let Some(chat) = self.open.as_ref().map(|o| o.id) else { return };
+        let Some(r) = self.open.as_mut().and_then(|o| o.rows.iter_mut().find(|r| r.msg.id == id)) else { return };
+        let Some(p) = r.msg.poll.as_mut().filter(|p| !p.closed) else { return };
+        let options = match at {
+            Some(i) if p.voted() => match p.answers.get(i) {
+                Some(a) if a.chosen && !p.quiz => vec![],
+                _ => return,
+            },
+            Some(i) => {
+                let Some(a) = p.answers.get_mut(i) else { return };
+                if p.multiple {
+                    a.picked = !a.picked;
+                    return;
+                }
+                vec![a.option.clone()]
+            }
+            None => p.answers.iter().filter(|a| a.picked).map(|a| a.option.clone()).collect(),
+        };
+        self.send(Cmd::Vote { chat, id, options });
+    }
+
+    fn probed(&mut self, proxy: Option<String>, vpn: Option<String>) {
+        let vpn = vpn.map_or("No VPN is connected".to_string(), |v| format!("VPN connected: {v}"));
+        let toast = match proxy {
+            Some(p) if self.settings.proxy.is_empty() => {
+                self.edit(Field::Proxy).set(&p);
+                self.apply_proxy();
+                let mut t = Toast::info('\u{e72e}', "Proxy set up", &format!("{p} · {vpn}"));
+                t.button = Some(("Undo".into(), Act::NoProxy));
+                t
+            }
+            Some(p) => Toast::info('\u{e72e}', "Proxy found", &format!("{p} · {vpn}")),
+            None => {
+                let mut t = Toast::info('\u{e774}', "No proxy on this PC", &format!("Start Tor Browser, then try again · {vpn}"));
+                t.button = Some(("Get Tor".into(), Act::Link { url: "https://www.torproject.org/download/".into(), ask: false }));
+                t
+            }
+        };
+        self.show(toast);
     }
 
     fn send_file(&mut self, path: PathBuf) {
@@ -2359,7 +2511,7 @@ impl Ui {
     pub fn wheel(&mut self, x: f32, delta: f32) {
         let step = delta * [65.0, 110.0, 190.0][self.settings.get(Choice::Scroll) as usize];
         let side = self.sidebar();
-        if self.screen != Screen::Main || self.viewer.is_some() || self.sheet.is_some() || self.lock.on {
+        if self.screen != Screen::Main || self.viewer.is_some() || self.story.is_some() || self.sheet.is_some() || self.lock.on {
         } else if x < side {
             self.list_scroll.1 -= step;
         } else if self.show_settings || self.show_info || self.open.as_ref().is_some_and(|o| o.find.is_some()) {
@@ -2412,6 +2564,7 @@ impl Ui {
             self.focus_changed(self.focused);
         } else {
             self.focused = false;
+            self.hush();
             if self.lock.set && self.settings.on(Toggle::LockHidden) && !self.lock.on {
                 self.lock();
             }
@@ -2443,7 +2596,7 @@ impl Ui {
 
     pub fn char(&mut self, c: u16) {
         let Some(f) = self.focus else { return };
-        if c < 32 || c == 127 {
+        if c < 32 || c == 127 || f == Field::Composer && self.recording() {
             return;
         }
         self.edit(f).type_char(c);
@@ -2521,6 +2674,9 @@ impl Ui {
             return;
         }
         let Some(f) = self.focus else { return };
+        if f == Field::Composer && self.recording() && !matches!(vk, VK_RETURN) {
+            return;
+        }
         match vk {
             VK_RETURN => match f {
                 // Ctrl+Enter always sends; plain Enter does what the user chose.
@@ -2588,6 +2744,9 @@ impl Ui {
         if self.menu.take().is_some() || self.toast.take().is_some() || self.forward.take().is_some() {
             return;
         }
+        if self.story.is_some() {
+            return self.show_story(None);
+        }
         if self.viewer.is_some() {
             return self.act(Act::CloseView);
         }
@@ -2600,6 +2759,7 @@ impl Ui {
         match &self.open {
             _ if self.show_settings => self.act(Act::Settings),
             Some(_) if self.show_info => self.act(Act::Back),
+            Some(_) if self.recording() => self.act(Act::Unrecord),
             Some(o) if o.find.is_some() => self.act(Act::Find),
             Some(o) if o.reply.is_some() || o.editing.is_some() => self.cancel_reply(),
             Some(_) => self.act(Act::Back),

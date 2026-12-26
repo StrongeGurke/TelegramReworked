@@ -24,6 +24,8 @@ fn number(chat: ChatId) -> i32 {
     (chat - SECRET) as u32 as i32
 }
 
+pub type Outgoing = (String, bool, Vec<u8>, Option<(i32, Vec<u8>)>);
+
 impl Net {
     fn with<R>(&self, id: i32, f: impl FnOnce(&mut Secret) -> R) -> Option<R> {
         self.secrets.borrow_mut().iter_mut().find(|s| s.id == id).map(f)
@@ -395,17 +397,17 @@ impl Net {
         Ok(())
     }
 
-    /// `file`: name, whether it is a photo, content.
-    pub async fn send_secret(&self, chat: ChatId, text: &str, reply: Option<i32>, file: Option<(String, bool, Vec<u8>)>) -> Res<Msg> {
+    /// `file`: name, whether it is a photo, content, and for voice messages the length and the bars.
+    pub async fn send_secret(&self, chat: ChatId, text: &str, reply: Option<i32>, file: Option<Outgoing>) -> Res<Msg> {
         let id = number(chat);
         let c = self.client()?;
         self.chores(id).await?;
         let mut way = Way::Message;
         let mut described = None;
-        if let Some((name, photo, mut data)) = file {
+        if let Some((name, photo, mut data, voice)) = file {
             let (key, iv) = (secret::random::<32>(), secret::random::<32>());
             let size = data.len() as i64;
-            let mime = mime(&name);
+            let mime = if voice.is_some() { "audio/ogg" } else { mime(&name) };
             let seen = if photo { image::decode(&data, 8192).map(|p| (p.w as i32, p.h as i32)) } else { None };
             let (w, h) = seen.unwrap_or((0, 0));
             secret::seal_file(&mut data, &key, &iv);
@@ -419,7 +421,10 @@ impl Net {
                 _ => return Err(InvocationError::Dropped("the upload failed")),
             });
             let photo = photo && seen.is_some();
-            described = Some(secret::File { key, iv, print, size, sealed_size: data.len() as i64, w, h, mime: mime.into(), name, photo, ..Default::default() });
+            let sealed_size = data.len() as i64;
+            let mut f = secret::File { key, iv, print, size, sealed_size, w, h, mime: mime.into(), name, photo, voice: voice.is_some(), ..Default::default() };
+            (f.secs, f.wave) = voice.unwrap_or_default();
+            described = Some(f);
         }
         let _line = self.line.lock().await;
         let random = secret::random_id();

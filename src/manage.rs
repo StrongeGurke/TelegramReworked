@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, rc::Rc};
 
-use grammers_client::{Client, tl};
+use grammers_client::{Client, message::InputMessage, tl};
 use grammers_session::types::PeerRef;
 
 use crate::{
@@ -67,7 +67,57 @@ impl Net {
     pub async fn manage(self: &Rc<Self>, c: &Client, cmd: Cmd) -> Res {
         use tl::functions as f;
         match cmd {
+            Cmd::Stories => self.stories(c).await?,
+            Cmd::StorySeen { peer, id } => self.story_seen(c, peer, id).await?,
+            Cmd::Vote { chat, id, options } => {
+                let ask = f::messages::SendVote { peer: self.peer(chat)?.into(), msg_id: id, options };
+                let updates = match c.invoke(&ask).await? {
+                    tl::enums::Updates::Updates(u) => u.updates,
+                    tl::enums::Updates::Combined(u) => u.updates,
+                    tl::enums::Updates::UpdateShort(u) => vec![u.update],
+                    _ => vec![],
+                };
+                for u in updates {
+                    if let tl::enums::Update::MessagePoll(u) = u {
+                        self.poll_update(u);
+                    }
+                }
+            }
+            Cmd::NewPoll { chat, question, answers, multiple } => {
+                let plain = |text| tl::types::TextWithEntities { text, entities: vec![] }.into();
+                let answers = answers.into_iter().map(|a| tl::types::InputPollAnswer { text: plain(a), media: None }.into()).collect();
+                let poll = tl::types::Poll {
+                    id: 0,
+                    closed: false,
+                    public_voters: false,
+                    multiple_choice: multiple,
+                    quiz: false,
+                    open_answers: false,
+                    revoting_disabled: false,
+                    shuffle_answers: false,
+                    hide_results_until_close: false,
+                    creator: false,
+                    subscribers_only: false,
+                    question: plain(question),
+                    answers,
+                    close_period: None,
+                    close_date: None,
+                    countries_iso2: None,
+                    hash: 0,
+                };
+                let media = tl::types::InputMediaPoll {
+                    poll: poll.into(),
+                    correct_answers: None,
+                    attached_media: None,
+                    solution: None,
+                    solution_entities: None,
+                    solution_media: None,
+                };
+                // The message itself arrives like any other.
+                c.send_message(self.peer(chat)?, InputMessage::new().media(media)).await?;
+            }
             Cmd::SendFile { chat, path } => self.send_file(c, chat, path).await?,
+            Cmd::SendVoice { chat, voice, reply } => self.send_voice(c, chat, voice, reply).await?,
             Cmd::Save { media, name, from } => self.save_media(c, media, &name, from).await?,
             Cmd::Tweak(chat, tweak) => self.tweak(c, chat, tweak).await?,
             Cmd::About(chat) => {

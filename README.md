@@ -89,6 +89,14 @@ devices that accepts gets it, so you may prefer your phone.
 The code follows [Telegram's published rules](https://core.telegram.org/api/end-to-end),
 but no independent expert has reviewed it.
 
+## Polls, stories and voice messages
+
+- **Polls**: vote, take a vote back, answer quizzes. Make one by right-clicking a group,
+  channel or *Saved Messages*.
+- **Stories** of your contacts and channels sit above the chat list. Watching one tells its
+  author, as in the official apps.
+- **Voice messages**: with nothing typed, the send button is a microphone.
+
 ## Several accounts
 
 Click your picture at the top left to add an account or switch (`Ctrl+1` to `Ctrl+9`). Each has its
@@ -106,7 +114,10 @@ what you give up when you do. [PRIVACY.md](PRIVACY.md) lists who your PC talks t
   while, or when closed. It can wipe everything after ten wrong tries.
 - **Hidden from screen capture.** Screenshots, recordings and Windows Recall see a black window.
 - **SOCKS5 proxy**, for example Tor. If the proxy is down, the app stays offline and
-  does not fall back to a direct connection.
+  does not fall back to a direct connection. *Set up for me* finds Tor or another proxy
+  already running on this PC, sets it up and says whether a VPN is connected.
+- **Foreign code stays out**: Windows is told to refuse DLLs from network shares and hooks
+  injected by other programs.
 - **Location and camera data are removed** from JPEG and PNG photos before sending. If that
   fails, the photo is not sent. Videos and other files are sent unchanged.
 - **No link previews** are requested for messages you send.
@@ -144,10 +155,9 @@ everything else: members, invite link, bot commands, shared settings.
 
 ## What is missing
 
-No calls, polls, stories, video messages recorded here, sticker picker or screen reader support
-yet. View-once media must be opened on your phone, and two-step verification is set up in an
-official app. Secret chats show photos and files, but no voice messages can be recorded.
-Channels show Telegram's official sponsored messages as plain text, because Telegram's
+There are no voice or video calls, on purpose. Posting stories, recording video messages, a sticker
+picker and screen reader support are not there yet. View-once media must be opened on your phone, and two-step verification is set up in an
+official app. Channels show Telegram's official sponsored messages as plain text, because Telegram's
 [API terms](https://core.telegram.org/api/terms) require it. Nothing is loaded from the
 advertiser unless you click.
 

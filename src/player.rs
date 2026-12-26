@@ -327,10 +327,15 @@ unsafe fn filmed(bytes: &[u8], side: u32, again: bool, tx: &SyncSender<Frame>) -
 
 /// All of a file's sound as one WAV, which Windows plays from memory.
 pub fn sound(bytes: &[u8]) -> Option<(Vec<u8>, f32)> {
+    if bytes.starts_with(b"OggS")
+        && let Some(voice) = crate::audio::open_ogg(bytes)
+    {
+        return Some(voice);
+    }
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
         let result = if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok() {
-            let r = wav(bytes);
+            let r = listen(bytes);
             let _ = MFShutdown();
             r.ok()
         } else {
@@ -341,14 +346,14 @@ pub fn sound(bytes: &[u8]) -> Option<(Vec<u8>, f32)> {
     }
 }
 
-unsafe fn wav(bytes: &[u8]) -> Result<(Vec<u8>, f32)> {
+unsafe fn listen(bytes: &[u8]) -> Result<(Vec<u8>, f32)> {
     unsafe {
         let r = reader(bytes)?;
         let t = ask(&r, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)?;
         let get = |k| t.GetUINT32(k);
         let (channels, rate, bits) = (get(&MF_MT_AUDIO_NUM_CHANNELS)?, get(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?, get(&MF_MT_AUDIO_BITS_PER_SAMPLE)?);
         let frame = channels * bits / 8;
-        let mut out = vec![0; 44];
+        let mut out = Vec::new();
         while let Some((_, s)) = sample(&r, AUDIO)? {
             let buffer = s.ConvertToContiguousBuffer()?;
             let (mut p, mut n) = (std::ptr::null_mut(), 0);
@@ -359,27 +364,34 @@ unsafe fn wav(bytes: &[u8]) -> Result<(Vec<u8>, f32)> {
                 break;
             }
         }
-        let len = out.len() as u32 - 44;
+        let len = out.len() as u32;
         if len == 0 || frame == 0 {
             return Err(windows::core::Error::empty());
         }
-        let head = [
-            &b"RIFF"[..],
-            &(len + 36).to_le_bytes(),
-            b"WAVEfmt ",
-            &16u32.to_le_bytes(),
-            &1u16.to_le_bytes(),
-            &(channels as u16).to_le_bytes(),
-            &rate.to_le_bytes(),
-            &(rate * frame).to_le_bytes(),
-            &(frame as u16).to_le_bytes(),
-            &(bits as u16).to_le_bytes(),
-            b"data",
-            &len.to_le_bytes(),
-        ];
-        out[..44].copy_from_slice(&head.concat());
-        Ok((out, len as f32 / (rate * frame) as f32))
+        Ok((wav(channels, rate, bits, &out), len as f32 / (rate * frame) as f32))
     }
+}
+
+/// Plain samples with the header Windows wants to see.
+pub fn wav(channels: u32, rate: u32, bits: u32, samples: &[u8]) -> Vec<u8> {
+    let frame = channels * bits / 8;
+    let len = samples.len() as u32;
+    [
+        &b"RIFF"[..],
+        &(len + 36).to_le_bytes(),
+        b"WAVEfmt ",
+        &16u32.to_le_bytes(),
+        &1u16.to_le_bytes(),
+        &(channels as u16).to_le_bytes(),
+        &rate.to_le_bytes(),
+        &(rate * frame).to_le_bytes(),
+        &(frame as u16).to_le_bytes(),
+        &(bits as u16).to_le_bytes(),
+        b"data",
+        &len.to_le_bytes(),
+        samples,
+    ]
+    .concat()
 }
 
 // ---------------------------------------------------------------- transparency in WebM

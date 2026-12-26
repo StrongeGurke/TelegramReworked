@@ -1226,6 +1226,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-pure"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
+
+[[package]]
 name = "os_info"
 version = "3.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1625,7 +1631,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "telegram-reworked"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "critical-section",
  "flate2",
@@ -1638,6 +1644,7 @@ dependencies = [
  "image-webp",
  "md5",
  "num-bigint",
+ "opus-pure",
  "pbkdf2",
  "qrcodegen",
  "schannel",

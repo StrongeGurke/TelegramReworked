@@ -30,6 +30,7 @@ use tokio::{sync::mpsc, task::AbortHandle, time::timeout};
 
 use crate::{
     convert::*,
+    guard,
     model::*,
     portal::Portal,
     secret::{Group, Secret},
@@ -123,6 +124,7 @@ async fn main(out: Out, mut rx: mpsc::UnboundedReceiver<(AccountId, Cmd)>) {
             Cmd::Setup(phone) => app.setup(phone),
             Cmd::SetupCode(code) => app.setup_code(code),
             Cmd::CheckUpdate { asked } => app.check_update(asked),
+            Cmd::Probe => app.probe(),
             Cmd::Update(release) => app.update(*release),
             cmd => {
                 if let Some(net) = app.net(to) {
@@ -340,6 +342,15 @@ impl App {
     }
 
     // ------------------------------------------------------------ new versions
+
+    fn probe(self: &Rc<Self>) {
+        let app = self.clone();
+        tokio::task::spawn_local(async move {
+            if let Ok((proxy, vpn)) = tokio::task::spawn_blocking(|| (guard::local_proxy(), guard::vpn())).await {
+                app.tell(Ev::Probed { proxy, vpn });
+            }
+        });
+    }
 
     fn check_update(self: &Rc<Self>, asked: bool) {
         let app = self.clone();
@@ -1155,6 +1166,12 @@ impl Net {
         Some(chat)
     }
 
+    pub fn poll_update(&self, u: tl::types::UpdateMessagePoll) {
+        let tl::enums::PollResults::Results(results) = u.results;
+        let closed = u.poll.map(|tl::enums::Poll::Poll(p)| p.closed);
+        self.send(Ev::Poll { id: u.poll_id, results, closed });
+    }
+
     async fn update(self: &Rc<Self>, update: Update) {
         use tl::enums::Update as U;
         let id_of = |p: &tl::enums::Peer| PeerId::from(p.clone()).bot_api_dialog_id_unchecked();
@@ -1223,6 +1240,7 @@ impl Net {
                     }
                     return;
                 }
+                U::MessagePoll(u) => return self.poll_update(u.clone()),
                 U::MessageReactions(r) => Ev::Reactions { chat: id_of(&r.peer), id: r.msg_id, text: reactions(&r.reactions) },
                 U::NewEncryptedMessage(m) => return self.secret_arrived(vec![m.message.clone()], Some(m.qts)).await,
                 U::Encryption(e) => return self.secret_changed(e.chat.clone()).await,
