@@ -1,0 +1,3 @@
+# Historical demo-only Telegram QR payload; decoded text is a placeholder, not a credential.
+# Suppress this single known false positive without weakening other secret detection.
+19d394fb8a8b6c758090c795d1fe72203380abd7:src/demo.rs:generic-api-key:118

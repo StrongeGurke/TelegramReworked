@@ -312,7 +312,8 @@ pub fn reply(account: AccountId, cmd: Cmd) -> Reply {
         // A walk through the login screens.
         Cmd::LogOut => vec![Ev::NeedApi],
         Cmd::Start(_) => vec![Ev::NeedLogin],
-        Cmd::Qr => vec![Ev::Qr("tg://login?token=ZGVtby1vbmx5LW5vdC1hLXJlYWwtdG9rZW4".into())],
+        // This is an intentionally invalid demo payload, never a real login token.
+        Cmd::Qr => vec![Ev::Qr("tg://login?token=demo".into())],
         Cmd::Setup(phone) if phone.ends_with("000") => vec![Ev::Error(format!("{TOO_MANY}. Telegram paused this for now, wait until tomorrow"))],
         Cmd::Setup(_) => vec![Ev::NeedSetupCode],
         Cmd::SetupCode(_) => vec![Ev::Key(1, String::new()), Ev::NeedCode],
