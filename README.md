@@ -33,6 +33,19 @@ terms and could put your account at risk. If you already have a key, enter it un
 trying, ideally until the next day, then try once. The app remembers when it happened and
 tells you when to try again. A key you already have works right away.
 
+## Verifying downloads
+
+The files are not code-signed yet ([code signing policy](docs/CODE_SIGNING.md)). Releases are built by the
+[public workflow](.github/workflows/build.yml), which attests each file. To check one with the
+[GitHub CLI](https://cli.github.com):
+
+```
+gh attestation verify TelegramReworked-Setup.exe --repo StrongeGurke/TelegramReworked
+```
+
+An attestation shows which workflow built a file. It is not a Windows publisher signature and does not
+affect the SmartScreen warning.
+
 ## Quiet by design
 
 Measured on Windows 11 with an NVIDIA GPU, demo data, build 0.5.0:
